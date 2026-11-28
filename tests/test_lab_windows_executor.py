@@ -708,7 +708,8 @@ try{Invoke-LabApi $config '/v1/executor/receipts' @{}|Out-Null}catch{$httpReject
 content_type=$handler.ContentType;version=$handler.Version;method=$handler.Method
 route_rejected=$routeRejected;http_rejected=$httpRejected
 request_disposed=$requestDisposed;response_disposed=$responseDisposed
-jobs=@($reply.jobs).Count;default_authorization=($null -eq $fakeClient.DefaultRequestHeaders.Authorization)
+jobs=@($reply.jobs).Count
+default_authorization=($null -eq $fakeClient.DefaultRequestHeaders.Authorization)
 }|ConvertTo-Json -Compress
 $fakeClient.Dispose()
 """,
