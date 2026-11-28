@@ -7,6 +7,11 @@ Trạng thái hiện tại: **chưa bật**, do chưa có kết nối và danh t
 khai/nghiệm thu. Thư mục này chuẩn bị thông tin kết nối và thiết kế thực thi;
 chưa cung cấp hoặc tuyên bố đã có bộ thực thi phản ứng thật.
 
+Bản gửi Kiên: [Kiên - AutoResponse.txt](Ki%C3%AAn%20-%20AutoResponse.txt), gồm
+lệnh kiểm model trên Ubuntu/Docker, điểm dừng trước executor còn thiếu, quy trình
+nghiệm thu live và đóng gói bằng chứng. Phần A chạy được ngay khi đủ input;
+phần C chỉ chạy sau khi phần mềm thực thi ở phần B được bàn giao.
+
 Không dùng IP trong hình cũ làm địa chỉ hiện tại. Script thu dữ liệu mới dùng
 mạng `10.20.0.0`, trong khi tài liệu lịch sử từng dùng `192.168.58.0`; phải lấy
 địa chỉ đang chạy. Máy laptop Thịnh không phải WIN11-TARGET của Kiên.
