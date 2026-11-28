@@ -1,5 +1,5 @@
 KIÊN - TRIỂN KHAI VÀ NGHIỆM THU AUTO RESPONSE TRÊN LAB 4 VM
-Nguồn phát hành: lab-response-v1.0.0 | cập nhật 28/11/2026
+Nguồn phát hành: lab-response-v1.0.0 | cập nhật 29/11/2026
 
 1. KẾT QUẢ BÀN GIAO VÀ GIỚI HẠN
 
@@ -342,6 +342,12 @@ trên console Windows lab:
 
 Installer kiểm hostname/policy/CA, tạo protected ProgramData root, enroll public
 CA vào trust store, kiểm canary SYSTEM thật rồi mới đăng ký worker/watchdog.
+Worker giữ HttpClient theo origin và dùng HTTP/1.1 để tái sử dụng kết nối HTTPS;
+receipt chỉ gửi lại khi payload mới hoặc chưa có acknowledgement bền vững.
+Không thay bằng vòng curl/IWR tạo TCP mới mỗi5giây: việc đó có thể làm nhiễu
+tcp_connection_count và dominant conversation của C2. Sau install/restart/mất
+kết nối, hoàn tất functional probes rồi chờ bucket đầy mới trước case AUTO;
+không xóa/lọc log management để ép feature khớp TRAIN.
 Phải INSTALLED/canary passed. Không Bypass/skipTLS. Root/task cũ hoặc cài lỗi giữa
 chừng: giữ artifact/task/journal, dừng trước arm và review tại console; không
 xóa root để cài lại. Resolve signing/execution policy theo quy trình lab.
@@ -386,6 +392,18 @@ Endpoint ready=true, policy hash đúng, heartbeat mới. Lỗi thì xem protect
 executor-events.log, canary/task/TLS/port/UTC tại Windows; không gửi endpoint.json
 hoặc service.json vào chat. First startup bucket300giây là PARTIAL/review; không
 coi nó là cơ sở dispatch AUTO.
+
+Kiểm việc tái sử dụng kết nối tại Windows khi không chạy functional HTTP probes:
+
+  $SocIp = Read-Host 'IP SOC đúng enrollment'
+  Get-NetTCPConnection -RemoteAddress $SocIp -RemotePort 8443 -State Established | Select-Object LocalAddress,LocalPort,OwningProcess
+  Start-Sleep -Seconds 15
+  Get-NetTCPConnection -RemoteAddress $SocIp -RemotePort 8443 -State Established | Select-Object LocalAddress,LocalPort,OwningProcess
+
+Worker ổn định phải giữ kết nối/LocalPort qua nhiều poll; đối chiếu PID worker.
+Nếu mỗi poll là kết nối mới, giữ SHADOW và kiểm server HTTP/1.1/proxy/timeout.
+Kết nối lại có thể hợp lệ sau lỗi, nhưng bucket bị ảnh hưởng cần review. Native
+telemetry vẫn giữ đầy đủ; orphan flow không được tự coi là evidence quy thuộc.
 
 9. NỐI N8N HIỆN CÓ
 

@@ -27,7 +27,7 @@ do {
         if (Test-Path -LiteralPath $directory) {
             foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json')) {
                 $journal=Read-LabJson $file.FullName
-                try { Send-LabReceipt $config $journal } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' }
+                try { Send-LabReceipt $config $journal $Root } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' }
             }
         }
         $canary=Read-LabJson (Join-Path $Root 'system-canary.json')
@@ -56,7 +56,7 @@ do {
                     }
                 }
             } finally { $lock.Dispose() }
-            if ($journal) { try { Send-LabReceipt $config $journal } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' } }
+            if ($journal) { try { Send-LabReceipt $config $journal $Root } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' } }
         }
     } catch { Write-LabLocalError $Root 'EXECUTOR_NOT_READY_OR_NETWORK_UNAVAILABLE' }
     if (-not $Once) { Start-Sleep -Seconds 5 }

@@ -372,20 +372,65 @@ function Invoke-LabJob([string]$Root,$Config,$Job) {
     return $journal
 }
 
+function Get-LabHttpClient([string]$Origin) {
+    $uri=[Uri]$Origin
+    if (-not $uri.IsAbsoluteUri -or $uri.Scheme -cne 'https' -or $uri.AbsolutePath -cne '/' -or
+        $uri.Query -or $uri.Fragment -or $uri.UserInfo) { throw 'Expected a bare HTTPS origin' }
+    $key=$uri.GetLeftPart([UriPartial]::Authority).ToLowerInvariant()
+    if (-not (Get-Variable -Name LabHttpClients -Scope Script -ErrorAction SilentlyContinue)) { $script:LabHttpClients=@{} }
+    if (-not $script:LabHttpClients.ContainsKey($key)) {
+        Add-Type -AssemblyName System.Net.Http
+        # Keep the platform chain and hostname validation. No certificate callback
+        # is installed; the private CA was enrolled by the separate installer.
+        $handler=[Net.Http.HttpClientHandler]::new()
+        $handler.AllowAutoRedirect=$false
+        $client=[Net.Http.HttpClient]::new($handler)
+        $client.Timeout=[TimeSpan]::FromSeconds(20)
+        $client.BaseAddress=[Uri]($key+'/')
+        $script:LabHttpClients[$key]=@{client=$client;handler=$handler}
+    }
+    return $script:LabHttpClients[$key].client
+}
+
 function Invoke-LabApi($Config,[string]$Route,$Body) {
     if ($Route -cnotin @('/v1/executor/poll','/v1/executor/receipts')) { throw 'Unknown executor API route' }
     $uri=[Uri]($Config.service_url+$Route)
     if ($uri.Scheme -cne 'https') { throw 'TLS service URL required' }
     [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-    # The normal Windows TLS chain and hostname checks remain enabled. Installation
-    # enrolls a reviewed CA; there is deliberately no validation callback or bypass.
-    return Invoke-RestMethod -Uri $uri.AbsoluteUri -Method Post -ContentType 'application/json; charset=utf-8' -Headers @{Authorization='Bearer '+$Config.token} -Body ([Text.Encoding]::UTF8.GetBytes(($Body|ConvertTo-Json -Depth 24 -Compress))) -TimeoutSec 20 -ErrorAction Stop
+    $client=Get-LabHttpClient $Config.service_url
+    $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Post,$uri)
+    $response=$null
+    try {
+        $request.Version=[Version]'1.1'
+        $request.Headers.Authorization=[Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer',$Config.token)
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($Body|ConvertTo-Json -Depth 24 -Compress))
+        $request.Content=[Net.Http.ByteArrayContent]::new($bytes)
+        $request.Content.Headers.ContentType=[Net.Http.Headers.MediaTypeHeaderValue]::Parse('application/json; charset=utf-8')
+        $response=$client.SendAsync($request).GetAwaiter().GetResult()
+        $null=$response.EnsureSuccessStatusCode()
+        return $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+    } finally {
+        if ($null -ne $response) { $response.Dispose() }
+        $request.Dispose()
+    }
 }
 
-function Send-LabReceipt($Config,$Journal) {
+function Send-LabReceipt($Config,$Journal,[string]$Root) {
+    if ([string]::IsNullOrWhiteSpace($Root)) { throw 'Protected root required for durable receipt acknowledgements' }
     $status=if ($Journal.phase -eq 'MUTATING') { 'PREPARED' } else { $Journal.phase }
-    Invoke-LabApi $Config '/v1/executor/receipts' @{
+    $receipt=@{
         endpoint_id=$Config.policy.endpoint_id;operation_id=$Journal.operation.operation_id;status=$status
         detail=$Journal.detail;observed_at=[long]$Journal.updated_at
-    } | Out-Null
+    }
+    $hash=Get-LabPolicyHash @{origin=$Config.service_url;policy_sha256=$Config.policy_sha256;receipt=$receipt}
+    $path=Join-Path $Root 'receipt-acks.json'
+    $ledger=if (Test-Path -LiteralPath $path) { Read-LabJson $path } else { @{version=1;receipts=@{}} }
+    if ($ledger.version -ne 1 -or $ledger.receipts -isnot [Collections.IDictionary]) { throw 'Invalid receipt acknowledgement ledger' }
+    $id=$Journal.operation.operation_id
+    if ($ledger.receipts.ContainsKey($id) -and $ledger.receipts[$id].sha256 -ceq $hash) { return }
+    $reply=ConvertTo-LabMap (Invoke-LabApi $Config '/v1/executor/receipts' $receipt)
+    if ($null -eq $reply -or $reply -isnot [Collections.IDictionary] -or -not $reply.ContainsKey('accepted') -or
+        $reply.accepted -isnot [bool] -or -not $reply.accepted) { throw 'Receipt acknowledgement was not accepted' }
+    $ledger.receipts[$id]=@{sha256=$hash;status=$status;observed_at=[long]$Journal.updated_at}
+    Write-LabJson $path $ledger
 }

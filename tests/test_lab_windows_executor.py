@@ -157,7 +157,7 @@ function Invoke-LabUndo($Config,$Journal){
  $script:calls.Add('undo');if($script:failUndo){throw 'undo-failed'}
 }
 function Remove-LabRollbackTask($OperationId){}
-function Invoke-LabApi($Config,$Route,$Body){$script:receipt=$Body}
+function Invoke-LabApi($Config,$Route,$Body){$script:receipt=$Body;return @{accepted=$true}}
 $root=Join-Path $env:TEMP ([Guid]::NewGuid().ToString());New-Item -Type Directory $root|Out-Null
 $config=@{policy=@{endpoint_id='win11'
 hostname=$env:COMPUTERNAME
@@ -180,7 +180,8 @@ created_at=(Get-LabUnixTime)
 expires_at=((Get-LabUnixTime)+300)
 policy_sha256=$config.policy_sha256}
 $one=Invoke-LabJob $root $config $job
-Send-LabReceipt $config $one
+$config.service_url='https://10.30.0.10:8443'
+Send-LabReceipt $config $one $root
 $script:failArm=$false;$job.operation_id='22222222-2222-4222-8222-222222222222'
 $two=Invoke-LabJob $root $config $job
 $script:failUndo=$true;$job.operation_id='33333333-3333-4333-8333-333333333333'
@@ -582,3 +583,146 @@ foreach($change in @('identity','logon','level','actions','disabled','deadline')
 """,
     )
     assert result == dict(accepted=True, rejected=[True] * 6)
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell native HttpClient required; no network requests")
+def test_https_client_pool_reuses_origin_and_preserves_native_certificate_validation(tmp_path):
+    result = run_ps(
+        tmp_path,
+        r"""
+$before=[Net.ServicePointManager]::ServerCertificateValidationCallback
+$one=Get-LabHttpClient 'https://10.30.0.10:8443'
+$two=Get-LabHttpClient 'https://10.30.0.10:8443/'
+$other=Get-LabHttpClient 'https://10.30.0.11:8443'
+$bad=$false;try{Get-LabHttpClient 'http://10.30.0.10:8443'|Out-Null}catch{$bad=$true}
+$redirect=$script:LabHttpClients['https://10.30.0.10:8443'].handler.AllowAutoRedirect
+@{same=[Object]::ReferenceEquals($one,$two)
+different=(-not [Object]::ReferenceEquals($one,$other));timeout=$one.Timeout.TotalSeconds
+type=$one.GetType().FullName;redirect=$redirect;bad_origin=$bad
+default_authorization=($null -eq $one.DefaultRequestHeaders.Authorization)
+callback_unchanged=[Object]::ReferenceEquals($before,[Net.ServicePointManager]::ServerCertificateValidationCallback)
+}|ConvertTo-Json -Compress
+""",
+    )
+    assert result == dict(
+        same=True,
+        different=True,
+        timeout=20,
+        type="System.Net.Http.HttpClient",
+        redirect=False,
+        bad_origin=True,
+        default_authorization=True,
+        callback_unchanged=True,
+    )
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell native host required; API mocked")
+def test_receipt_ack_retries_failures_survives_restart_and_sends_each_changed_payload(tmp_path):
+    result = run_ps(
+        tmp_path,
+        f"""
+$root='{str(tmp_path).replace(chr(39), chr(39) * 2)}'
+$config=@{{policy=@{{endpoint_id='win11'}};policy_sha256=('a'*64);service_url='https://10.30.0.10:8443'}}
+$journal=@{{operation=@{{operation_id='11111111-1111-4111-8111-111111111111'}}
+ phase='APPLIED';updated_at=(Get-LabUnixTime);detail='readback verified'}}
+$script:calls=0;$script:behavior='fail'
+function Invoke-LabApi($Config,$Route,$Body){{
+ $script:calls++
+ if($script:behavior -eq 'fail'){{throw 'offline'}}
+ if($script:behavior -eq 'malformed'){{return @{{accepted=$false}}}}
+ return @{{accepted=$true}}
+}}
+$failed=$false;try{{Send-LabReceipt $config $journal $root}}catch{{$failed=$true}}
+$afterFailure=Test-Path -LiteralPath (Join-Path $root 'receipt-acks.json')
+$script:behavior='malformed'
+$malformed=$false;try{{Send-LabReceipt $config $journal $root}}catch{{$malformed=$true}}
+$script:behavior='ok';Send-LabReceipt $config $journal $root
+Send-LabReceipt $config $journal $root
+$afterDuplicate=$script:calls
+# Dot sourcing again resets process-only state while durable acknowledgements remain.
+$fakeApi=${{function:Invoke-LabApi}}
+. '{WINDOWS / "Executor.Common.ps1"}'
+Set-Item -Path Function:Invoke-LabApi -Value $fakeApi
+Send-LabReceipt $config $journal $root
+$afterRestart=$script:calls
+$journal.phase='ROLLED_BACK';$journal.detail='restored';Send-LabReceipt $config $journal $root
+$journal.updated_at++;Send-LabReceipt $config $journal $root
+$journal.detail='restoration readback';Send-LabReceipt $config $journal $root
+Send-LabReceipt $config $journal $root
+@{{failed=$failed;malformed=$malformed;failure_ack_written=$afterFailure
+after_duplicate=$afterDuplicate;after_restart=$afterRestart;calls=$script:calls
+ledger=(Read-LabJson (Join-Path $root 'receipt-acks.json'))}}|ConvertTo-Json -Depth 10 -Compress
+""",
+    )
+    assert result["failed"] and result["malformed"]
+    assert not result["failure_ack_written"]
+    assert result["after_duplicate"] == result["after_restart"] == 3
+    assert result["calls"] == 6
+    assert len(result["ledger"]["receipts"]) == 1
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell HttpClient with in-memory fake handler; no network")
+def test_http_transport_uses_json_per_request_auth_disposal_and_route_boundary(tmp_path):
+    result = run_ps(
+        tmp_path,
+        r"""
+Add-Type -AssemblyName System.Net.Http
+Add-Type -ReferencedAssemblies System.Net.Http -TypeDefinition @'
+using System;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+public sealed class LabFakeHttpHandler : HttpMessageHandler {
+ public int Calls; public bool Fail;
+ public string Body, Auth, ContentType, Version, Method, Url;
+ public HttpRequestMessage Request; public HttpResponseMessage Response;
+ protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+                                                       CancellationToken cancellation) {
+  Calls++; Request=request; Body=request.Content.ReadAsStringAsync().Result;
+  Auth=request.Headers.Authorization.ToString();
+  ContentType=request.Content.Headers.ContentType.ToString();
+  Version=request.Version.ToString(); Method=request.Method.ToString();
+  Url=request.RequestUri.AbsoluteUri;
+  Response=new HttpResponseMessage(Fail ? HttpStatusCode.InternalServerError : HttpStatusCode.OK);
+  Response.Content=new StringContent("{\"jobs\":[]}");
+  return Task.FromResult(Response);
+ }
+}
+'@
+$script:handler=[LabFakeHttpHandler]::new()
+$script:fakeClient=[Net.Http.HttpClient]::new($script:handler)
+function Get-LabHttpClient($Origin){return $script:fakeClient}
+$config=@{service_url='https://10.30.0.10:8443';token=('t'*40)}
+$reply=Invoke-LabApi $config '/v1/executor/poll' @{endpoint_id='win11';value='plain'}
+$requestDisposed=$false
+try{$handler.Request.Content.ReadAsStringAsync()|Out-Null}catch{$requestDisposed=$true}
+$responseDisposed=$false
+try{$handler.Response.Content.ReadAsStringAsync()|Out-Null}catch{$responseDisposed=$true}
+$routeRejected=$false
+try{Invoke-LabApi $config '/v1/executor/poll?other=1' @{}|Out-Null}catch{$routeRejected=$true}
+$handler.Fail=$true
+$httpRejected=$false
+try{Invoke-LabApi $config '/v1/executor/receipts' @{}|Out-Null}catch{$httpRejected=$true}
+@{calls=$handler.Calls;authorization_matches=($handler.Auth -ceq ('Bearer '+$config.token))
+content_type=$handler.ContentType;version=$handler.Version;method=$handler.Method
+route_rejected=$routeRejected;http_rejected=$httpRejected
+request_disposed=$requestDisposed;response_disposed=$responseDisposed
+jobs=@($reply.jobs).Count;default_authorization=($null -eq $fakeClient.DefaultRequestHeaders.Authorization)
+}|ConvertTo-Json -Compress
+$fakeClient.Dispose()
+""",
+    )
+    assert result == dict(
+        calls=2,
+        authorization_matches=True,
+        content_type="application/json; charset=utf-8",
+        version="1.1",
+        method="POST",
+        route_rejected=True,
+        http_rejected=True,
+        request_disposed=True,
+        response_disposed=True,
+        jobs=0,
+        default_authorization=True,
+    )

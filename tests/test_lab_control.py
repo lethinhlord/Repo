@@ -379,3 +379,36 @@ def test_wazuh_alias_can_map_to_distinct_verified_windows_hostname(tmp_path):
     row["incident"]["asset_id"] = "WAZUH-ENDPOINT-ALIAS"
     c.accept_incident(row)
     assert c.tick("exec")["jobs_created"] == 1
+
+
+def test_two_polls_reuse_one_http_connection_without_weakening_roles(tmp_path):
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    c = engine(tmp_path)
+    handler = importlib.import_module("lab_runtime.service").make_handler(c)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    try:
+        socket = None
+        for _ in range(2):
+            connection.request(
+                "GET", "/v1/operator/state", headers={"Authorization": "Bearer " + "o" * 40}
+            )
+            response = connection.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())["mode"] == "SHADOW"
+            assert response.version == 11
+            assert connection.sock is not None
+            if socket is None:
+                socket = connection.sock
+            else:
+                assert connection.sock is socket
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
