@@ -10,8 +10,8 @@ từ laptop Thịnh, thu lại 48 TRAIN, train lại, làm lại pilot collectio
 VM thứ năm. Cần nghiệm thu native mới trên đúng Windows lab. Không cài executor
 hoặc thử chặn/khóa trên laptop cá nhân của Thịnh.
 
-Bốn VM vẫn là Kali, Windows 11, Wazuh/SOC và Suricata. SOC có thể dùng chung IP
-với Wazuh manager. Không cần Domain Controller: account action dùng SID tài khoản
+Bốn VM vẫn là Kali, Windows 11, Wazuh/SOC và Suricata. Mẫu enrollment trong bản
+này đặt SOC chung máy và IP với Wazuh manager. Không cần Domain Controller: account action dùng SID tài khoản
 local đã enroll. Giữ nguyên collector, API cũ và n8n đang phục vụ lab. Companion
 dùng project Compose/state riêng, không reset Git checkout cũ.
 
