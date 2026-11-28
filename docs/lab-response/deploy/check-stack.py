@@ -18,6 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -207,6 +208,47 @@ subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1
                 healthy=True,
             )
             call("/v1/transport", "ingest", sign_envelope(mark, credentials["ingest"]))
+            # Synthetic native-shaped records deliberately arrive after the close.
+            # They MUST stay PARTIAL/SHADOW. This tests actual pipeline -> saved
+            # estimator through n8n without a feature upload or an action bypass.
+            native = []
+            for index, event_id in enumerate(("4625", "4624")):
+                timestamp = datetime.fromtimestamp(time.time() - 400 + index, UTC).isoformat()
+                native.append(
+                    dict(
+                        offset=index * 1000,
+                        raw=dict(
+                            id="collision",
+                            timestamp=timestamp,
+                            rule=dict(id="67023", level=7),
+                            agent=dict(id="001", name="WIN11-TARGET"),
+                            location="Security",
+                            data=dict(
+                                win=dict(
+                                    system=dict(
+                                        eventID=event_id,
+                                        systemTime=timestamp,
+                                        providerName="Microsoft-Windows-Security-Auditing",
+                                        channel="Security",
+                                    ),
+                                    eventdata=dict(
+                                        targetUserName="datn_lab01",
+                                        targetUserSid=enrollment["allowed_account_sids"][0],
+                                        ipAddress=enrollment["allowed_ips"][0],
+                                        logonType="3",
+                                    ),
+                                )
+                            ),
+                        ),
+                    )
+                )
+            acknowledged = call(
+                "/v1/ingest",
+                "ingest",
+                sign_envelope(dict(stream_id=stream, records=native), credentials["ingest"]),
+            )
+            if acknowledged["accepted"] != 2:
+                raise ValueError("Signed synthetic evidence did not reach the native adapter")
             report["checks"].append("scoped_poll_job_receipt_and_signed_transport_protocol")
             print("PASS: isolated control protocol", flush=True)
             # Offline TRAIN-derived smoke inputs exercise saved wrappers, NEVER action ingress.
@@ -285,7 +327,17 @@ subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1
             result = docker("exec", runner, "n8n", "execute", "--id=datnComponentCheck")
             if "jobs_created" not in result or "SHADOW" not in result:
                 raise ValueError("n8n did not execute the authenticated control route")
+            state = call("/v1/operator/state")
+            decisions = state["decisions"]
+            if (
+                not decisions
+                or decisions[0]["probability_malicious"] is None
+                or any(item["disposition"] != "ASSISTED" for item in decisions)
+                or any(item["authority"] == "AI_AUTO_LAB" for item in state["jobs"])
+            ):
+                raise ValueError("Synthetic partial evidence must infer and remain assisted")
             report["checks"].append("actual_n8n_2_44_6_import_and_authenticated_workflow_execution")
+            report["checks"].append("signed_synthetic_raw_pipeline_real_prediction_stays_assisted")
             report["status"] = "PASS_COMPONENTS_ONLY"
         except BaseException:
             diagnostic = subprocess.run(
