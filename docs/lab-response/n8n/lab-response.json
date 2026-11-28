@@ -1,0 +1,45 @@
+{
+  "name": "DATN Lab Live Response",
+  "active": false,
+  "nodes": [
+    {
+      "id": "manual-start",
+      "name": "Manual acceptance",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 100],
+      "parameters": {}
+    },
+    {
+      "id": "schedule",
+      "name": "Every ten seconds",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300],
+      "parameters": {"rule": {"interval": [{"field": "seconds", "secondsInterval": 10}]}}
+    },
+    {
+      "id": "evaluate-dispatch",
+      "name": "Evaluate and dispatch lab decisions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [320, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "http://lab-autoresponse:8080/v1/workflow/tick",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({execution_id: String($execution.id)}) }}",
+        "options": {"timeout": 90000}
+      },
+      "notes": "Select one private Header Auth credential named DATN Lab Workflow. Keep the service's HTTP listener on the private Docker network; only TLS8443 is published. HTTP success is not containment proof."
+    }
+  ],
+  "connections": {
+    "Manual acceptance": {"main": [[{"node": "Evaluate and dispatch lab decisions", "type": "main", "index": 0}]]},
+    "Every ten seconds": {"main": [[{"node": "Evaluate and dispatch lab decisions", "type": "main", "index": 0}]]}
+  },
+  "settings": {"executionOrder": "v1", "saveExecutionProgress": true}
+}
