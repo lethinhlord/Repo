@@ -361,3 +361,21 @@ def test_applied_after_no_mutation_disarms_and_restores_lease(tmp_path):
     assert c.mode() == "SHADOW"
     with pytest.raises(ValueError, match="lease"):
         c.functional_job(body)
+
+
+def test_wazuh_alias_can_map_to_distinct_verified_windows_hostname(tmp_path):
+    c = engine(tmp_path / "old")
+    config = json.loads(json.dumps(c.config))
+    config["state_dir"] = str(tmp_path / "new")
+    config["asset_bindings"] = {"win11": ["WAZUH-ENDPOINT-ALIAS"]}
+    c = type(c)(
+        config,
+        predictor=lambda row: dict(probability_malicious=0.99, development_prediction=1),
+        live=None,
+    )
+    enroll(c)  # Actual Windows hostname remains WIN11-TARGET.
+    c.arm()
+    row = incident()
+    row["incident"]["asset_id"] = "WAZUH-ENDPOINT-ALIAS"
+    c.accept_incident(row)
+    assert c.tick("exec")["jobs_created"] == 1

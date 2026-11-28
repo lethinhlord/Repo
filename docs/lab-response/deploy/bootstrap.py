@@ -238,6 +238,7 @@ def create_bundle(enrollment, output, root, *, certificates=True):
             "state_dir": "/state",
             "credentials": credentials,
             "endpoints": [{"policy": policy, "policy_sha256": digest}],
+            "asset_bindings": {enrollment["endpoint_id"]: [enrollment["windows_agent_name"]]},
             "probability_floor": 0.9,
             "risk_floor": 0.65,
         }

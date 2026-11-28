@@ -138,6 +138,21 @@ class Control:
             raise ValueError("endpoint credentials must match enrolled policies")
         if len({p["hostname"].casefold() for p in self.policies.values()}) != len(self.policies):
             raise ValueError("duplicate endpoint hostname cannot be uniquely attributed")
+        bindings = config.get(
+            "asset_bindings", {key: [policy["hostname"]] for key, policy in self.policies.items()}
+        )
+        if set(bindings) != set(self.policies):
+            raise ValueError("asset bindings must identify every enrolled endpoint")
+        self.asset_to_endpoint = {}
+        for endpoint, names in bindings.items():
+            if not isinstance(names, list) or not names:
+                raise ValueError("each endpoint requires an explicit observed asset name")
+            for name in names:
+                if not isinstance(name, str) or not 1 <= len(name) <= 128 or name != name.strip():
+                    raise ValueError("invalid observed asset name")
+                if name.casefold() in self.asset_to_endpoint:
+                    raise ValueError("duplicate observed asset binding")
+                self.asset_to_endpoint[name.casefold()] = endpoint
         for key in ("probability_floor", "risk_floor"):
             value = config.get(key, 0.9 if key == "probability_floor" else 0.65)
             if type(value) not in (int, float) or not 0 <= value <= 1:
@@ -382,14 +397,7 @@ class Control:
         reasons = []
         probability, prediction = None, None
         family = row.get("family_hint")
-        endpoint = next(
-            (
-                key
-                for key, p in self.policies.items()
-                if p["hostname"].casefold() == row.get("asset_id", "").casefold()
-            ),
-            None,
-        )
+        endpoint = self.asset_to_endpoint.get(row.get("asset_id", "").casefold())
         if row.get("feature_schema_version") != "features-v5-http-v1":
             reasons.append("schema_mismatch")
         if row.get("observation_quality") != "COMPLETE":
