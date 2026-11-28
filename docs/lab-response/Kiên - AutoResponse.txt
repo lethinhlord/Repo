@@ -1,752 +1,744 @@
-KIÊN - AUTO RESPONSE
-Chạy model đã train, chuẩn bị lab và nghiệm thu phản ứng tự động thật
-Ngày lập: 28/11/2026
-
-ĐỌC TRƯỚC KHI CHẠY
-==================
-Tài liệu dành cho lab 4 VM của Kiên. Model đã train xong trên Google Colab;
-không cần chuyển sang Kaggle hoặc train lại để kiểm tra đường suy luận.
-
-TÌNH TRẠNG PHẦN MỀM KHI LẬP BẢN NÀY:
-  - ĐÃ CÓ: model Account/C2, Docker chạy suy luận, script lấy thông tin Windows.
-  - CHƯA CÓ: executor chặn IP/khóa tài khoản và luồng model mới -> phản ứng live.
-  - Model mới là development-20261127T154124Z, schema features-v5-http-v1.
-  - Model giữ automation_eligible=false, deployment_eligible=false và chưa có
-    external validation/test. Quyền thử phản ứng trong lab là quyền vận hành
-    riêng của chủ lab; không sửa metadata để giả thành model đã đạt nghiệm thu.
-
-Vì vậy, KIÊN CHẠY ĐƯỢC PHẦN A NGAY khi có các file đầu vào bên dưới.
-PHẦN B là điều kiện phải hoàn thành trước. PHẦN C chỉ chạy sau khi đã có bản
-thực thi thật và hướng dẫn triển khai đúng bản đó. Bản txt này không tự cung
-cấp executor còn thiếu, không phải lệnh bật AUTO bằng cách đổi một cờ.
-
-Kết quả phần A phải ghi MODEL_SMOKE_PASS, real_response_proven=false.
-Chỉ có bằng chứng phần C mới được kết luận phản ứng tự động thật đã hoạt động.
-
-0. PHÂN CÔNG VÀ BỘ BÀN GIAO
-===========================
-Kiên: kiểm tra VM, cung cấp danh tính/kết nối, chạy cài đặt và thử nghiệm tại lab.
-Thịnh/người phụ trách code: bàn giao model đúng checksum; triển khai executor,
-luồng live và hoàn tác; cung cấp commit, lệnh cài/chạy/status/rollback đã kiểm tra.
-
-0.1. Bốn VM đang có
-  1) Kali: tạo hoạt động lab và kiểm tra kết nối được phép.
-  2) Windows 11: endpoint mục tiêu, Sysmon + Wazuh Agent.
-  3) Ubuntu Wazuh: Manager/Indexer/Dashboard; ghi rõ SOAR/API/n8n nằm cùng VM
-     này hay trên máy điều khiển hiện có. Không tự suy ra có một VM thứ năm.
-  4) Ubuntu NET-SENSOR: Suricata, quan sát đường đi traffic của lab.
-
-Ghi hostname/IP hiện tại của từng NIC. Catalog từng dùng Windows 10.20.0.10
-và HTTP lab 10.40.0.10:8081; tài liệu cũ còn dùng 192.168.58.x. Đây là thông tin
-lịch sử để đối chiếu, KHÔNG phải allowlist đã được chốt cho phiên chạy này.
-
-0.2. Thịnh gửi Kiên những gì
-  [ ] File Kiên - AutoResponse.txt này.
-  [ ] Source: https://github.com/lethinhlord/Repo
-  [ ] Archive model gốc từ Colab:
-      development-model-development-20261127T154124Z.tar.gz
-      SHA-256:
-      1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0
-  [ ] Để smoke test 48 mẫu: bản train.jsonl đúng byte của bộ đã kiểm tra.
-      File trên máy Thịnh: D:\Repo\data\processed-development-v1\train.jsonl
-      SHA-256:
-      ab793526d1fb902bed8f2caa23a5ee479a9ff3632b9f38928667213dc67495b1
-  [ ] Cách nhận hai file dữ liệu/model qua Drive hoặc kênh nội bộ tin cậy.
-      Source code lấy từ GitHub. Model/train là file riêng, không tự có khi clone.
-
-Không nén lại archive rồi giữ checksum cũ, không sửa xuống dòng train.jsonl,
-không đổi tên file .joblib thành model production, không đưa secret lên GitHub.
-Đường dẫn D:\ của Thịnh không tồn tại trên Ubuntu của Kiên: dùng đường dẫn file
-đã nhận thực tế trên máy đang chạy, theo các ô nhập ở phần A.
-
-0.3. Mốc phiên bản
-  SOURCE_CHECK_COMMIT = 3c8e7b5aa672036e32d10764018c1a26f4e3c96b
-    Có đủ Docker runner và Get-EndpointInfo.ps1 dùng ở phần A.
-  MODEL_TRAINING_COMMIT = 0fcacb145146eb9657739e76b56a870f75818ac1
-    Là source đã dùng để train artifact, không phải commit bật phản ứng thật.
-  AUTO_RESPONSE_RELEASE_COMMIT = CHƯA ĐƯỢC BÀN GIAO.
-    Mốc này phải được bổ sung khi có phần mềm phần B. Không dùng hai mốc trên
-    để tuyên bố executor đã có hoặc đã được nghiệm thu.
-
-A. CÁC BƯỚC CHẠY ĐƯỢC NGAY
-==========================
-
-A1. Lấy thông tin Windows 11 mục tiêu
------------------------------------
-Máy chạy: Windows VM của Kiên, không phải laptop Thịnh.
-Mở Windows PowerShell 64-bit; dùng quyền quản trị để đọc được đầy đủ inventory.
-Khối sau tải đúng script đã pin, kiểm checksum rồi ghi report. Script chỉ đọc,
-không chặn IP, khóa tài khoản, sửa dịch vụ hoặc đổi execution policy.
-
-```powershell
-$ErrorActionPreference = 'Stop'
-$AR_WinStamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
-$AR_WinRoot = Join-Path $env:USERPROFILE ("Desktop\DATN-AR-$AR_WinStamp")
-if (Test-Path -LiteralPath $AR_WinRoot) { throw 'Thu muc phien da ton tai' }
-New-Item -ItemType Directory -Path $AR_WinRoot | Out-Null
-$AR_InventoryScript = Join-Path $AR_WinRoot 'Get-EndpointInfo.ps1'
-$AR_InventoryUrl = 'https://raw.githubusercontent.com/lethinhlord/Repo/3c8e7b5aa672036e32d10764018c1a26f4e3c96b/docs/lab-response/Get-EndpointInfo.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri $AR_InventoryUrl -OutFile $AR_InventoryScript
-$AR_ExpectedScriptHash = 'e3d375e4bb27be9dee9e92233db58434c17e89cfd1380cd9c11410b288419960'
-if ((Get-FileHash -LiteralPath $AR_InventoryScript -Algorithm SHA256).Hash.ToLowerInvariant() -ne $AR_ExpectedScriptHash) {
-    throw 'Sai SHA-256 script; dung va giu file de kiem tra'
-}
-& $AR_InventoryScript -OutputPath (Join-Path $AR_WinRoot 'endpoint-info.json')
-if (-not $?) { throw 'Inventory chua thanh cong' }
-$AR_Endpoint = Get-Content -LiteralPath (Join-Path $AR_WinRoot 'endpoint-info.json') -Raw | ConvertFrom-Json
-$AR_Endpoint | Select-Object hostname, windows11_workstation, process_is_64_bit, administrator, expected_lab_hostname, actions_executed
-```
-
-Đọc report:
-  - windows11_workstation và process_is_64_bit cần đúng cho endpoint dự kiến.
-  - actions_executed=false, response_enabled=false là kết quả đúng của inventory.
-  - Kiểm tra IP của từng NIC, WazuhSvc, sshd/WinRM, Schedule và firewall profiles.
-  - Xác nhận datn_lab01/02/03 có tồn tại; ghi SID thực tế, không đoán SID.
-  - expected_lab_hostname=false cần đối chiếu inventory/tên agent; không đổi tên
-    Windows chỉ để làm trường này thành true.
-  - Direct Administrators membership chưa chứng minh hết quyền/nhóm lồng nhau
-    hoặc tài khoản có đang được dịch vụ dùng hay không.
-
-Nếu script bị execution policy chặn, gửi lỗi và kết quả Get-ExecutionPolicy -List;
-không tự hạ chính sách toàn máy để vượt bước này. Nếu report thiếu quyền/field,
-gửi cả warnings, không tự điền giá trị còn thiếu thành PASS.
-
-A2. Tạo thư mục phiên riêng trên Ubuntu SOAR
-------------------------------------------
-Máy chạy: Ubuntu đang/được chọn chạy SOAR của Kiên.
-Các khối bash A2-A5 chạy trong CÙNG một terminal riêng để giữ biến AR_ROOT.
-Nếu đóng terminal, ghi lại đường dẫn và tạo phiên mới khi chạy lại toàn bộ;
-không ghi đè evidence của phiên trước.
-
-Docker phải có sẵn và truy cập được bằng tài khoản hiện tại. Nếu thiếu Docker,
-Git hoặc Python, gửi lỗi để chuẩn bị tài nguyên; không gỡ/cài đè stack đang có.
-Tham khảo Docker Ubuntu: https://docs.docker.com/engine/install/ubuntu/
-
-```bash
-set -Eeuo pipefail
-umask 022
-for AR_TOOL in git docker python3 curl; do
-  command -v "$AR_TOOL" >/dev/null || { printf 'Thieu lenh: %s\n' "$AR_TOOL" >&2; exit 1; }
-done
-test "$(docker info --format '{{.OSType}}')" = linux
-AR_ROOT="$(mktemp -d "$HOME/DATN-AR-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
-export AR_ROOT
-chmod 0700 "$AR_ROOT"
-mkdir "$AR_ROOT/artifact" "$AR_ROOT/input" "$AR_ROOT/evidence"
-printf 'AR_ROOT=%s\n' "$AR_ROOT"
-git clone --no-checkout https://github.com/lethinhlord/Repo.git "$AR_ROOT/source"
-git -C "$AR_ROOT/source" checkout --detach 3c8e7b5aa672036e32d10764018c1a26f4e3c96b
-git -C "$AR_ROOT/source" rev-parse HEAD > "$AR_ROOT/evidence/source-commit.txt"
-git -C "$AR_ROOT/source" status --porcelain > "$AR_ROOT/evidence/source-status.txt"
-test ! -s "$AR_ROOT/evidence/source-status.txt"
-docker version > "$AR_ROOT/evidence/docker-version.txt"
-date -u +%Y-%m-%dT%H:%M:%SZ > "$AR_ROOT/evidence/session-start-utc.txt"
-```
-
-Đạt bước này: source-commit.txt đúng mốc A2, source-status.txt rỗng, Docker Linux
-truy cập được. AR_ROOT giữ mode 0700 để riêng tư; umask 022 cho phép user 65532
-trong container đọc script COPY vào image và hai input mount read-only. Không
-đổi sang umask 077 cho clone/input rồi chạy tiếp A4: các file 0600 sẽ bị từ chối. Không switch/pull đè checkout đang giữ dữ liệu collection cũ.
-
-A3. Nhận file và xác minh đúng byte
----------------------------------
-Tải model/train từ bộ Thịnh bàn giao vào Ubuntu. Nhập hai đường dẫn CÓ THẬT
-trên Ubuntu, không nhập đường dẫn D:\ trên Windows.
-
-```bash
-read -r -p 'Duong dan archive model goc tren Ubuntu: ' AR_MODEL_SOURCE
-read -r -p 'Duong dan train.jsonl smoke48 tren Ubuntu: ' AR_RECORDS_SOURCE
-python3 -I - "$AR_MODEL_SOURCE" "$AR_RECORDS_SOURCE" "$AR_ROOT" <<'PY'
-import hashlib, json, sys
-from collections import Counter
-from pathlib import Path
-root = Path(sys.argv[3])
-items = [
-    (Path(sys.argv[1]), root / 'artifact/model.tar.gz', '1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0'),
-    (Path(sys.argv[2]), root / 'input/records.jsonl', 'ab793526d1fb902bed8f2caa23a5ee479a9ff3632b9f38928667213dc67495b1'),
-]
-receipt = {}
-for source, target, expected in items:
-    if not source.is_file() or source.stat().st_size > 32 * 1024 * 1024:
-        raise SystemExit(f'Missing/oversized input: {source}')
-    raw = source.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected:
-        raise SystemExit(f'SHA-256 mismatch: {source}; do not replace expected hash')
-    with target.open('xb') as handle:
-        handle.write(raw)
-    if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
-        raise SystemExit(f'Copy checksum mismatch: {target}')
-    receipt[str(target.relative_to(root))] = expected
-rows = [json.loads(line) for line in (root / 'input/records.jsonl').read_text(encoding='utf-8-sig').splitlines() if line.strip()]
-if len(rows) != 48 or len({r['run_id'] for r in rows}) != 48:
-    raise SystemExit('Expected 48 unique training records for this smoke test')
-if Counter((r['family'], r['label']) for r in rows) != Counter({('account', 0): 12, ('account', 1): 12, ('c2', 0): 12, ('c2', 1): 12}):
-    raise SystemExit('Wrong smoke input strata')
-with (root / 'evidence/input-checksums.json').open('x', encoding='utf-8') as handle:
-    json.dump(receipt, handle, indent=2)
-print('PASS: original archive and 48 TRAIN records copied without changing input')
-PY
-```
-
-Nếu thiếu file, checksum sai, hoặc thư mục đã có file: dừng, giữ log và hỏi lại
-bộ bàn giao. Không sửa hash cho khớp file vừa tải, không dùng bộ 40 run cũ thay.
-
-A4. Build image và chạy suy luận model
-------------------------------------
-Build đầu cần Internet; suy luận bên trong container không có mạng. Không cần GPU.
-Mô hình được giữ nguyên calibration và threshold. Script kiểm archive trước nạp.
-
-```bash
-AR_IMAGE="$(docker build --quiet --file "$AR_ROOT/source/docs/development-runtime/Dockerfile" "$AR_ROOT/source" 2> "$AR_ROOT/evidence/docker-build.log")"
-[[ "$AR_IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
-printf '%s\n' "$AR_IMAGE" > "$AR_ROOT/evidence/docker-image-id.txt"
-test ! -e "$AR_ROOT/evidence/predictions.json"
-docker run --rm --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --pids-limit 128 --memory 1g --cpus 2 \
-  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  --mount "type=bind,source=$AR_ROOT/artifact/model.tar.gz,target=/input/model.tar.gz,readonly" \
-  --mount "type=bind,source=$AR_ROOT/input/records.jsonl,target=/input/records.jsonl,readonly" \
-  "$AR_IMAGE" --archive /input/model.tar.gz \
-  --sha256 1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0 \
-  --records /input/records.jsonl \
-  > "$AR_ROOT/evidence/predictions.pending.json" \
-  2> "$AR_ROOT/evidence/inference-stderr.log"
-python3 -I - "$AR_ROOT" <<'PY'
-import hashlib, json, math, sys
-from collections import Counter
-from pathlib import Path
-root = Path(sys.argv[1])
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
-pending = root / 'evidence/predictions.pending.json'
-raw = pending.read_bytes()
-result = json.loads(raw)
-require(result['status'] == 'DEVELOPMENT_INFERENCE_COMPLETE', 'Inference status mismatch')
-require(result['model_version'] == 'development-20261127T154124Z', 'Wrong model version')
-require(result['archive_sha256'] == '1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0', 'Wrong archive hash')
-require(result['records_sha256'] == 'ab793526d1fb902bed8f2caa23a5ee479a9ff3632b9f38928667213dc67495b1', 'Wrong input hash')
-require(result['record_count'] == len(result['predictions']) == 48, 'Expected 48 predictions')
-require(result['automation_eligible'] is result['deployment_eligible'] is False, 'Wrong model scope')
-predictions = result['predictions']
-require(len({r['run_id'] for r in predictions}) == 48, 'Duplicate/missing run IDs')
-require(Counter(r['family'] for r in predictions) == Counter({'account': 24, 'c2': 24}), 'Wrong family counts')
-for record in predictions:
-    p, threshold = record['probability_malicious'], record['development_threshold']
-    require(math.isfinite(p) and math.isfinite(threshold) and 0 <= p <= 1 and 0 <= threshold <= 1, 'Invalid probability/threshold')
-    require(record['development_prediction'] == int(p >= threshold), 'Prediction/threshold mismatch')
-    require(record['automation_eligible'] is record['deployment_eligible'] is False, 'Wrong record scope')
-with (root / 'evidence/predictions.json').open('xb') as handle:
-    handle.write(raw)
-receipt = dict(status='MODEL_SMOKE_PASS', records=48,
-               real_response_proven=False, scope='TRAIN_FUNCTIONAL_CHECK_ONLY',
-               model_version=result['model_version'],
-               predictions_sha256=hashlib.sha256(raw).hexdigest())
-with (root / 'evidence/model-smoke-result.json').open('x', encoding='utf-8') as handle:
-    json.dump(receipt, handle, indent=2)
-print(json.dumps(receipt, indent=2))
-PY
-```
-
-Đạt A4: model-smoke-result.json có MODEL_SMOKE_PASS, đủ 48 dòng, model_version đúng.
-automation_eligible/deployment_eligible=false là đúng scope. Không đổi chúng.
-Nếu Docker/Python lỗi thì không có kết luận PASS; predictions.pending.json có
-thể chỉ là file dở. Gửi inference-stderr.log và docker-build.log để kiểm tra.
-Kết quả trên 48 dòng TRAIN không phải validation/test và không kích hoạt actuator.
-
-A5. Lưu trạng thái API, Wazuh và thông tin kết nối hiện tại
---------------------------------------------------------
-Trên Ubuntu SOAR (cùng terminal A2 nếu dùng AR_ROOT):
-
-```bash
-hostname > "$AR_ROOT/evidence/soar-hostname.txt"
-ip -brief address > "$AR_ROOT/evidence/soar-addresses.txt"
-for AR_ENDPOINT in ready model/ready; do
-  AR_NAME="${AR_ENDPOINT//\//-}"
-  if curl --fail --silent --show-error --connect-timeout 3 --max-time 10 \
-      "http://127.0.0.1:8000/$AR_ENDPOINT" \
-      > "$AR_ROOT/evidence/$AR_NAME.pending.json" \
-      2> "$AR_ROOT/evidence/$AR_NAME-stderr.log"; then
-    mv -n -- "$AR_ROOT/evidence/$AR_NAME.pending.json" "$AR_ROOT/evidence/$AR_NAME.json"
-  else
-    printf 'UNAVAILABLE: %s\n' "$AR_ENDPOINT" > "$AR_ROOT/evidence/$AR_NAME-unavailable.txt"
-  fi
-done
-```
-
-Đọc file để biết API thật đang nạp model nào. /ready báo ready chỉ là dịch vụ
-hiện tại sẵn sàng; không chứng minh đã nạp model mới hoặc đã có actuator.
-Trên máy Thịnh lúc kiểm tra, API vẫn là model week3-20261023T030617Z/schema v2,
-strong_actions_enabled=false. Kiên phải báo trạng thái thật của lab mình.
-Không tự docker compose up/recreate API cũ trong bước thu inventory này.
-
-Trên đúng VM Wazuh Manager, chạy và lưu nguyên kết quả trong báo cáo bàn giao:
-
-```bash
-hostname
-ip -brief address
-sudo /var/ossec/bin/agent_control -l
-sudo /var/ossec/bin/wazuh-control info
-```
-
-Nếu Wazuh nằm trên VM khác SOAR, ghi riêng hai máy; không dùng AR_ROOT của một
-máy như thể nó tự tồn tại ở máy kia. Không gửi client.keys, .env hoặc API token.
-Agent ID để tác động phải là Windows mục tiêu, không phải 000/all/NET-SENSOR.
-
-Gửi Thịnh:
-  - endpoint-info.json từ A1 và thư mục evidence từ A2-A5.
-  - Hostname/IP/Agent ID; IP peer C2 thực tế và đường đi qua Suricata.
-  - IP lab cho phép chặn; SID local account cho phép khóa; danh sách IP/tài khoản
-    quản trị, Wazuh/SOAR/Suricata cần bảo vệ.
-  - Cách truy cập quản trị: SSH/VPN/WinRM hoặc Kiên chạy tại chỗ; user và tên/
-    đường dẫn key/secret đã lưu. Không gửi mật khẩu/private key vào chat/report.
-
-ĐIỂM DỪNG HIỆN TẠI
-Nếu chưa nhận được bộ phần mềm B, hoàn tất phần A rồi gửi kết quả. Không chuyển
-48 dự đoán TRAIN thành lệnh chặn thật, không bật rule dựa vào label của file train.
-
-B. ĐIỀU KIỆN PHẢI CÓ TRƯỚC KHI NGHIỆM THU PHẢN ỨNG THẬT
-=======================================================
-Bộ phần mềm cần được người phụ trách code triển khai và bàn giao thêm:
-
-B1. Release có commit bất biến và lệnh cài/chạy/status/rollback thật sự tồn tại.
-    Source 3c8e7b5 của phần A không có các lệnh này. Tài liệu không đặt ra tên
-    API/script giả để Kiên chép vào rồi nhận 404/FileNotFound.
-B2. Luồng mới cho dữ liệu live -> feature/context đúng schema -> đúng model
-    development-20261127T154124Z -> quyết định có thẩm quyền lab -> executor.
-    Có kiểm danh tính endpoint, nguồn, IP/SID quy thuộc; kiểm độ mới và đầy đủ.
-    Thiếu dữ liệu đưa review, không điền 0 cho feature thiếu hoặc đoán SID/IP.
-B3. Chính sách lab đã chốt: chỉ WIN11-TARGET đã enroll, IP/SID allowlist cụ thể,
-    IP quản lý/tài khoản đặc quyền được bảo vệ. Không nhận shell command tùy ý.
-B4. Chặn IP bằng rule riêng theo operation ID, đúng peer và Inbound/Outbound.
-    Khóa local account theo SID; không khóa nhầm tên trùng/domain/service/admin.
-B5. Journal được bảo vệ, lưu trạng thái ban đầu trước thay đổi. Mỗi operation ID
-    có một payload bất biến; gửi lặp không tạo hành động kép hoặc gia hạn TTL.
-    Một mục tiêu chỉ có một lease đang hoạt động; xung đột phải bị từ chối.
-B6. Hoàn tác tại Windows không phụ thuộc việc SOAR còn kết nối. Đăng ký và kiểm
-    task dưới SYSTEM trước mutation; canary vô hại phải chạy thành công dưới
-    cùng principal. Có xử lý reboot và retry khi hoàn tác lỗi.
-    TTL đề xuất 300 giây, trần 900 giây; con số cấu hình thật phải ghi vào manifest.
-B7. Chỉ trả APPLIED sau read-back endpoint. Transport timeout là UNKNOWN và cần
-    đối chiếu operation ID. Wazuh báo gửi lệnh không đồng nghĩa endpoint đã áp dụng.
-B8. Có receipt/log liên kết source_event_id, incident_id, model_version, probability,
-    threshold, operation_id, endpoint, IP/SID, UTC apply và rollback.
-B9. Có phương án kill switch dừng hành động mới và thao tác cứu hộ/rollback riêng
-    đã thử, bảo toàn journal. Không dùng xóa toàn bộ firewall rule hoặc bật mọi user.
-B10. Bộ triển khai chứng minh không biến metadata model thành production eligible,
-     không sửa source/dataset đã duyệt để ép pass, không phản ứng với evidence cũ.
-
-Chỉ khi B1-B10 được kiểm và ghi bằng chứng mới chạy C. Việc Kiên tự bật builtin
-Wazuh netsh từ một rule có thể kiểm tra một cơ chế Wazuh, nhưng chưa chứng minh
-AI model mới đã quyết định và tự phản ứng. Phải giữ đủ chuỗi AI -> action.
-
-C. CHẠY NGHIỆM THU SAU KHI BỘ PHẦN MỀM B ĐÃ ĐƯỢC BÀN GIAO
-========================================================
-Phần này là quy trình kiểm thử và thu bằng chứng; hiện chưa có lệnh bật/chạy
-executor đi kèm. Dùng đúng lệnh của release được bàn giao ở B1, ghi commit vào
-biên bản. Nếu cần điền AUTO_RESPONSE_RELEASE_COMMIT mà chưa có: dừng.
-
-C1. Chuẩn bị phiên live
-----------------------
-  1) Tạo session/case ID mới, không dùng run_id cũ của collection để phát lệnh.
-  2) Ghi UTC, commit model/pipeline/controller, image ID và config hash thực tế.
-  3) Ghi Agent ID/hostname/IP/NIC, allowlist/protected list và TTL thực tế.
-  4) Xác nhận model mới ở đúng đường quyết định; đường ghi incident/receipt bền vững.
-  5) Kiểm thử canary SYSTEM và rollback riêng trước, không chờ sau khi đã khóa.
-  6) Xác nhận tài khoản ban đầu bật, không bị Windows account-lockout từ thử trước;
-     HTTP/SMB lab cần dùng đang truy cập được. Nếu baseline không tốt, chưa chạy ca.
-  7) Chỉ một ca hoạt động tại một thời điểm. Đợi ca trước hoàn tác và hết cửa sổ/
-     grace theo release trước khi bắt đầu ca sau, để event không trộn sang ca mới.
-
-C2. Bốn ca tối thiểu, chạy theo thứ tự
-------------------------------------
-  AR-01 Account benign: hoạt động đăng nhập hợp lệ, kể cả typo/recovery hợp lệ.
-        Kỳ vọng: không khóa user, không chặn nguồn; hoạt động hợp lệ vẫn dùng được.
-  AR-02 C2 benign: polling/HTTP lab hợp lệ, có mẫu gần giống beacon.
-        Kỳ vọng: không chặn IP; kết nối mới vẫn thành công.
-  AR-03 Account malicious: kịch bản bất thường đã cho phép trên tài khoản lab.
-        Kỳ vọng: AI tạo quyết định liên kết đúng SID; executor tự khóa, rồi hoàn tác.
-  AR-04 C2 malicious: kịch bản beacon/traffic lab đã cho phép tới peer allowlist.
-        Kỳ vọng: AI tạo quyết định đúng peer; executor tự chặn, rồi hoàn tác.
-
-Có thể tham chiếu tên profile thật trong config/development-catalog.yaml:
-  - ACCOUNT-BENIGN-TWO-TYPOS-THEN-SUCCESS / ACCOUNT-MALICIOUS-BURST-THEN-SUCCESS.
-  - C2-BENIGN-HEALTH-POLL / C2-MALICIOUS-HTTP-BEACON.
-Catalog này mô tả profile đã dùng phát triển, không tự là lệnh test AutoResponse.
-Đối chiếu transport, tài khoản, nhịp chạy và IP hiện tại với release B. Không lấy
-nhãn benign/malicious trong catalog hoặc train.jsonl làm tín hiệu cho executor.
-Không dùng lại JSON raw/predictions cũ như thể là event live vừa phát sinh.
-
-Khuyến nghị mỗi ca lặp 3 lần với session mới và baseline được kiểm lại. Giữ cả
-ca bị báo nhầm/bỏ sót; không chỉ quay ca dễ thành công để ghi nghiệm thu.
-
-C3. Quy trình cụ thể cho AR-03 (khóa local account)
--------------------------------------------------
-  1) Chọn đúng SID local account allowlist, không dùng tài khoản quản trị.
-  2) Ghi trạng thái enabled và thử một đăng nhập mới bằng mật khẩu đúng.
-     Với SMB: dùng probe tạo connection/session mới mỗi lần tới IP/hostname
-     Windows đã xác minh, chỉ định rõ HOSTNAME\localuser và kiểm danh tính tài
-     khoản thực tế trong sự kiện phía server. Đóng CHỈ session do bài thử tạo
-     tới đúng đích trước khi probe tiếp; mở thêm cửa sổ/share có thể dùng lại
-     session cũ. Không xóa toàn bộ kết nối SMB của máy.
-     Mật khẩu chỉ nhập tại lab, không đặt vào command line, transcript hoặc ảnh.
-  3) Chạy profile mới bằng runner của release B. Quan sát Wazuh -> feature -> AI
-     -> decision -> executor. Không bấm lệnh khóa thủ công trong ca end-to-end.
-  4) Lưu probability/threshold/decision/model_version và source/incident/operation ID.
-  5) Đọc lại đúng SID: Enabled=False; receipt phải quy thuộc đúng operation.
-  6) Dùng lại CHÍNH QUY TRÌNH probe ở bước 2, connection mới và đúng
-     HOSTNAME\localuser/IP đích, bằng mật khẩu đã thành công trước đó.
-     Phải có bằng chứng bị từ chối do account disabled, không chỉ login failed.
-     Event 4625 có nhiều nguyên nhân; đối chiếu Status/SubStatus, user/SID, thời gian.
-     0xC0000072 là mã account disabled để tham khảo khi xuất hiện trong bằng chứng.
-  7) Một tài khoản đối chứng được phép vẫn hoạt động; mạng/SMB phải còn thông.
-     Không để firewall/IP block từ ca trước làm đăng nhập timeout rồi kết luận khóa.
-  8) Sau TTL, kiểm Enabled trở về trạng thái ban đầu và lặp đúng probe đó,
-     xác minh fresh authentication/danh tính phía server rồi mới ghi thành công.
-     Giữ receipt rollback, timestamp và phép thử sau phục hồi.
-
-Mỗi probe xác minh cũng tạo event thật: lưu riêng ID/role/timestamp của probe,
-đối chiếu nó có nằm trong cửa sổ feature hay không. Release B phải quản lý
-window/lease để tránh hành động kép; không xóa probe khỏi raw để làm giống train.
-
-Lưu ý: Disable-LocalUser không phải thao tác kết thúc mọi phiên đã mở. Phiên cũ
-vẫn dùng được không tự chứng minh khóa thất bại; cần thử đăng nhập mới. Không
-đổi bài kiểm thành logoff/kill-process nếu yêu cầu đang chỉ là disable account.
-
-Lệnh đọc trạng thái trên Windows, chỉ sau khi có SID đúng từ inventory:
-
-```powershell
-$AR_SidText = Read-Host 'SID local account thuc te dang kiem tra'
-if ($AR_SidText -notmatch '^S-1-5-21-(\d+-){3}\d+$') { throw 'SID local khong hop le' }
-$AR_Sid = [Security.Principal.SecurityIdentifier]::new($AR_SidText)
-Get-LocalUser -SID $AR_Sid -ErrorAction Stop | Select-Object Name, SID, Enabled
-[DateTime]::UtcNow.ToString('o')
-```
-
-Lệnh đọc này không khóa user và không chứng minh workflow đã chạy. Không tự
-chuyển nó thành lệnh Disable-LocalUser để làm minh chứng ca tự động.
-
-C4. Quy trình cụ thể cho AR-04 (chặn IP)
---------------------------------------
-  1) Chọn đúng IP peer đã chốt; ghi rõ hướng kết nối Windows -> peer hoặc peer
-     -> Windows, protocol, port, NIC/route. Domain phải có quy thuộc IP rõ ràng;
-     không block IP suy đoán hoặc IP quản trị/Wazuh/SOAR/Suricata.
-  2) Trước test, kiểm một kết nối TCP/HTTP mới tới dịch vụ lab: phải thành công.
-     Ghi request/response và timestamp; xác nhận server lab còn hoạt động.
-  3) Chạy profile mới bằng runner của release B; thu chuỗi đến AI và quyết định.
-  4) Executor tự tạo rule theo operation ID. Đọc lại rule đang bật, Action=Block,
-     đúng direction, đúng RemoteAddress và đúng phạm vi đã được cho phép.
-  5) Tạo một kết nối TCP/HTTP MỚI theo cùng đường bước 2: phải bị chặn. Không lấy
-     ping đơn lẻ hoặc phiên keep-alive cũ làm phép thử quyết định.
-  6) Từ một VM đối chứng còn được phép, xác nhận cùng server/service vẫn sống;
-     đường quản lý và một kết nối ngoài phạm vi thử vẫn bình thường.
-  7) Sau TTL, rule riêng của operation không còn tác động, kết nối mới thành công.
-     Chứng minh rule/ràng buộc có từ trước ca không bị xóa hay thay đổi theo.
-
-Lệnh đọc rule theo TÊN THỰC TẾ từ receipt; không có sẵn hai tên này trong repo:
-
-```powershell
-$AR_InName = Read-Host 'Name cua rule Inbound tu receipt'
-$AR_OutName = Read-Host 'Name cua rule Outbound tu receipt'
-if ([string]::IsNullOrWhiteSpace($AR_InName) -or [string]::IsNullOrWhiteSpace($AR_OutName) -or $AR_InName -eq $AR_OutName) {
-    throw 'Can hai Name rieng dung theo receipt'
-}
-$AR_Rules = @(Get-NetFirewallRule -Name @($AR_InName, $AR_OutName) -ErrorAction Stop)
-if ($AR_Rules.Count -ne 2 -or @($AR_Rules | Where-Object { $_.Name -ne $AR_InName -and $_.Name -ne $AR_OutName }).Count -ne 0) {
-    throw 'Tap rule khong khop receipt'
-}
-$AR_Rules | Select-Object Name, Enabled, Direction, Action, PolicyStoreSourceType
-$AR_Rules | Get-NetFirewallAddressFilter | Select-Object InstanceID, LocalAddress, RemoteAddress
-[DateTime]::UtcNow.ToString('o')
-```
-
-Đối chiếu tên/direction/address từ dữ liệu, không ghi PASS chỉ vì tìm thấy một
-rule. Sau rollback, việc truy vấn tên rule trả not-found có thể là kết quả đúng;
-phải kèm kiểm tra rule cũ được giữ và traffic mới hoạt động lại.
-
-C5. AR-01/AR-02: chứng minh không phản ứng nhầm
----------------------------------------------
-  1) Ghi baseline và bảo đảm không còn operation/lease cũ.
-  2) Tạo hoạt động benign mới bằng profile đã ghi trong kế hoạch.
-  3) Lưu prediction và decision, kể cả score cao hoặc vào review.
-  4) Đợi trọn thời gian quan sát/quyết định của release B; kiểm queue không còn
-     hành động đang chờ. Chưa có event đến không được gọi là benign đã PASS.
-  5) Kiểm đúng user vẫn Enabled như baseline, không có rule mới cho peer, đăng
-     nhập/kết nối mới vẫn tốt. Giữ bằng chứng event đã đi qua đủ pipeline.
-  6) Nếu benign bị khóa/chặn: ca FAIL. Nếu đi review thay vì tự phân loại, ghi
-     rõ REVIEW/không hành động, không gán thành model phát hiện benign chính xác.
-
-C6. Các ca kiểm lỗi phải có trước kết luận nghiệm thu
----------------------------------------------------
-  - Gửi lại cùng operation ID/payload: không tạo rule/hành động kép, không tăng TTL.
-  - Cùng operation ID nhưng payload khác: bị từ chối, giữ dấu vết xung đột.
-  - Mất kết nối sau dispatch: hiển thị UNKNOWN cho tới khi đối chiếu endpoint;
-    không gửi mù một operation mới.
-  - Sau một hành động đã xác minh, ngắt CHỈ đường điều khiển SOAR theo kế hoạch:
-    local rollback vẫn chạy. Giữ console VMware để cứu hộ, không cắt cả lab tùy ý.
-  - Reboot thử trong phiên riêng đã được chuẩn bị: operation quá hạn được xử lý,
-    không để rule/user bị giữ vô thời hạn. Lưu startup reconciliation evidence.
-  - Mục tiêu ngoài allowlist/IP quản trị/admin/service account: bị từ chối trước
-    mutation. Dùng request kiểm có chủ đích, không thực sự thử khóa admin để demo.
-  - Tài khoản ban đầu disabled hoặc rule có sẵn: không tự bật/xóa khi hoàn tác.
-  - SID đổi hoặc điều kiện hệ thống không còn đúng: giữ review/error, không áp
-    dụng/hoàn tác lên tài khoản mới chỉ vì tên giống nhau.
-
-D. MINH CHỨNG VÀ CÁCH KẾT LUẬN
-=============================
-D1. Hồ sơ mỗi ca (cấu trúc cần có; file chưa tồn tại không được thay bằng dữ liệu giả)
-
-  case-AR-03/
-    case-manifest.json          Thông tin phiên, commit, model, mục tiêu, TTL.
-    baseline/                   User/rule/traffic ban đầu, canary/rollback preflight.
-    events/                     Raw event mới, event ID, đồng hồ nguồn, thời điểm nhận.
-    features.json               Feature/context thực tế đã dùng.
-    prediction.json             Score, threshold, model version; không dùng label làm input.
-    decision.json               Ai/luồng nào cấp quyền lab, mục tiêu và lý do hành động.
-    operation.json              ID, action, IP/SID, deadline; payload bất biến.
-    endpoint-apply-receipt.json Read-back thật trên Windows.
-    probe-before.txt            Phép thử ban đầu thành công.
-    probe-during.txt            Phép thử sau chặn/khóa với điều kiện tương ứng.
-    endpoint-rollback.json      Trạng thái hoàn tác và read-back.
-    probe-after.txt             Phép thử sau hoàn tác thành công.
-    controller.log             Log liên kết đủ IDs và lỗi/retry.
-    screenshots-or-video/       Ảnh/video gốc tại VM, không tạo ảnh PASS mô phỏng.
-    result.json                PASS/FAIL/REVIEW/INCOMPLETE, nêu giới hạn.
-
-Nếu release thực tế đặt tên file khác thì tạo bảng ánh xạ, không đổi/sửa log
-nguồn để giống tên mẫu. Credential không được đưa vào gói minh chứng.
-
-D2. Mẫu biên bản ĐỂ ĐIỀN SAU KHI CHẠY, không phải receipt do executor tạo
-
-```json
-{
-  "case_id": "AR-03-CHUA-CHAY",
-  "result": "NOT_RUN",
-  "source_event_id": null,
-  "incident_id": null,
-  "operation_id": null,
-  "model_version": "development-20261127T154124Z",
-  "auto_response_release_commit": null,
-  "endpoint_hostname": null,
-  "wazuh_agent_id": null,
-  "target_ip_or_sid": null,
-  "probability": null,
-  "threshold": null,
-  "ttl_seconds": null,
-  "applied_at_utc": null,
-  "rollback_at_utc": null,
-  "baseline_verified": false,
-  "real_endpoint_change_verified": false,
-  "traffic_or_logon_effect_verified": false,
-  "rollback_verified": false,
-  "real_response_proven": false,
-  "notes": "Mau chua chay; chi dien tu bang chung that"
-}
-```
-
-D3. Tiêu chí kết luận
-  MODEL_SMOKE_PASS: chỉ A4; model nạp/suy luận được trên dữ liệu đã bàn giao.
-  ACTUATOR_COMPONENT_PASS: kiểm riêng actuator có tác dụng và hoàn tác; chưa đủ
-    kết luận AI tự quyết định nếu actuator được gọi trực tiếp bởi người thử.
-  AUTO_RESPONSE_CASE_PASS: event live -> model mới -> quyết định -> operation
-    -> tác dụng endpoint -> hoàn tác, đúng mục tiêu; đủ log đối chiếu, không có
-    người bấm chặn/khóa trong đường end-to-end. Ca benign phải không bị tác động.
-  REVIEW: cần người xem/thiếu điều kiện quyết định; không đồng nghĩa phát hiện đúng.
-  INCOMPLETE/UNKNOWN: thiếu event, thiếu receipt, mất kết nối hoặc chưa xác minh.
-  FAIL: sai mục tiêu, tác động benign, chặn/khóa không có tác dụng, không hoàn tác,
-    có hành động ngoài phạm vi, hoặc không bảo toàn trạng thái cần giữ.
-
-Chỉ ghi "Phản ứng tự động hoạt động trong các ca lab đã kiểm tra" khi bộ ca tối
-thiểu và các điều kiện nghiệm thu tương ứng đã đạt. Lưu cả lần lỗi và số lần thử.
-Không đổi cổng đánh giá sau khi thấy kết quả để biến ca thất bại thành PASS.
-Không kết luận "model production-ready" hoặc tỷ lệ phát hiện ngoài lab từ demo.
-
-D4. Đóng gói evidence từ Ubuntu SOAR sau khi đã lưu đủ file
-
-Lệnh sau chỉ đóng gói thư mục evidence, không tự thu file còn nằm trên Windows,
-Kali hay NET-SENSOR. Chép các file cần thiết từ từng máy vào đúng phiên trước,
-giữ nguyên bản gốc, lập bảng máy nguồn/đường dẫn/thời điểm/hash. Chỉ đóng gói
-snapshot đã chốt, không còn process ghi vào; không pack trực tiếp log live
-hoặc dùng symlink làm thư mục evidence.
-Kiểm nội dung
-không có password/.env/private key/token trước khi đóng gói và gửi.
-
-```bash
-python3 -I - "$AR_ROOT" <<'PY'
-import hashlib, io, json, os, stat, sys, tarfile
-from pathlib import Path
-root = Path(sys.argv[1]).resolve()
-evidence = root / 'evidence'
-evidence_st = evidence.lstat()
-if not stat.S_ISDIR(evidence_st.st_mode):
-    raise SystemExit('Evidence root must be a real directory, not a symlink')
-evidence_identity = (evidence_st.st_dev, evidence_st.st_ino)
-def signature(st):
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-def scan():
-    current = evidence.lstat()
-    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != evidence_identity:
-        raise SystemExit('Evidence root replaced during packaging')
-    files = {}
-    for path in sorted(evidence.rglob('*')):
-        st = path.lstat()
-        if stat.S_ISLNK(st.st_mode):
-            raise SystemExit(f'Refuse symlink: {path}')
-        if stat.S_ISDIR(st.st_mode):
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            raise SystemExit(f'Refuse non-regular file: {path}')
-        files[path.relative_to(evidence).as_posix()] = signature(st)
-    return files
-def sha_file(path):
-    h = hashlib.sha256()
-    with path.open('rb') as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
-def write_new(path, data):
-    with path.open('xb') as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-class HashingReader:
-    def __init__(self, handle):
-        self.handle, self.h, self.count = handle, hashlib.sha256(), 0
-    def read(self, size=-1):
-        chunk = self.handle.read(size)
-        self.h.update(chunk)
-        self.count += len(chunk)
-        return chunk
-names = ['autoresponse-evidence.tar.gz', 'evidence-sha256.json',
-         'autoresponse-evidence.sha256', 'packaging-result.json']
-finals = [root / name for name in names]
-pending = [root / (name + '.pending') for name in names]
-if any(p.exists() for p in finals + pending):
-    raise SystemExit('Previous output/pending exists; preserve it and use a new snapshot/session')
-before = scan()
-if not before:
-    raise SystemExit('No evidence files')
-inventory = {}
-with tarfile.open(pending[0], 'x:gz') as archive:
-    for relative, expected_signature in before.items():
-        path = evidence / relative
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as handle:
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode) or signature(st) != expected_signature:
-                raise SystemExit(f'Evidence changed before reading: {relative}')
-            info = tarfile.TarInfo('evidence/' + relative)
-            info.size, info.mode, info.mtime = st.st_size, 0o600, int(st.st_mtime)
-            reader = HashingReader(handle)
-            archive.addfile(info, reader)
-            if reader.count != st.st_size or signature(os.fstat(handle.fileno())) != expected_signature:
-                raise SystemExit(f'Evidence changed while reading: {relative}')
-            inventory[relative] = reader.h.hexdigest()
-    if scan() != before:
-        raise SystemExit('Evidence files added/removed/changed during packaging')
-    manifest = (json.dumps(inventory, indent=2, sort_keys=True, ensure_ascii=False) + '\n').encode('utf-8')
-    info = tarfile.TarInfo('evidence-sha256.json')
-    info.size, info.mode = len(manifest), 0o600
-    archive.addfile(info, io.BytesIO(manifest))
-with tarfile.open(pending[0], 'r:gz') as archive:
-    members = archive.getmembers()
-    expected = {'evidence/' + relative for relative in inventory} | {'evidence-sha256.json'}
-    if len(members) != len(expected) or {m.name for m in members} != expected or not all(m.isfile() for m in members):
-        raise SystemExit('Archive inventory mismatch')
-    if archive.extractfile('evidence-sha256.json').read() != manifest:
-        raise SystemExit('Archived manifest mismatch')
-    for relative, expected_sha in inventory.items():
-        h = hashlib.sha256()
-        with archive.extractfile('evidence/' + relative) as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-                h.update(chunk)
-        if h.hexdigest() != expected_sha:
-            raise SystemExit(f'Archived evidence checksum mismatch: {relative}')
-sha = sha_file(pending[0])
-write_new(pending[1], manifest)
-write_new(pending[2], (sha + '  ' + finals[0].name + '\n').encode('ascii'))
-result = dict(status='EVIDENCE_PACKAGE_VERIFIED', archive=finals[0].name,
-              archive_sha256=sha, files=len(inventory), assessment_performed=False)
-for index in (0, 1, 2):
-    os.chmod(pending[index], 0o444)
-    with pending[index].open('rb') as handle:
-        os.fsync(handle.fileno())
-    os.link(pending[index], finals[index])
-write_new(pending[3], (json.dumps(result, indent=2) + '\n').encode('utf-8'))
-os.chmod(pending[3], 0o444)
-os.link(pending[3], finals[3])
-for path in pending:
-    path.unlink()
-print(json.dumps(result, indent=2))
-print('Packaging only; this command does not assert AUTO_RESPONSE_CASE_PASS.')
-PY
-```
-
-Chỉ nhận gói là hoàn tất khi packaging-result.json có EVIDENCE_PACKAGE_VERIFIED
-và checksum khớp. File .pending hoặc thiếu marker là chưa hoàn tất; giữ lại để
-điều tra và tạo snapshot/phiên mới, không đổi tên file dở thành kết quả cuối.
-Lệnh kiểm hash trên cùng Ubuntu: cd "$AR_ROOT" rồi sha256sum --check autoresponse-evidence.sha256.
-
-Gửi archive + file .sha256 + packaging-result.json qua kênh bàn giao, ghi rõ đang là phần A hay đã có
-phần C. Người nhận phải đối chiếu hash và từng file trước khi chấm nghiệm thu.
-Không công khai gói chứa hostname/IP/SID của lab trên GitHub.
-
-E. XỬ LÝ VƯỚNG MẮC
-==================
-  - Không có model.tar.gz/train.jsonl: thiếu file riêng; clone Git không sinh ra.
-  - SHA không khớp: tải lại bản gốc Thịnh gửi, không sửa expected hash.
-  - Docker permission denied/daemon down: sửa đúng quyền/dịch vụ lab đã chốt;
-    giữ log, không thay khóa hoặc cài đè Docker trong phiên đang nghiệm thu.
-  - input stream corrupted khi nạp bằng Python Windows: dùng Docker Linux ở A4;
-    không sửa file model hoặc bỏ calibration để nạp cho qua.
-  - Không gọi được localhost:8000: chỉ là trạng thái API hiện tại, kiểm riêng;
-    smoke model A4 là container riêng, không cần chiếm port8000.
-  - API hiện model cũ/schema v2: chưa nối model mới. Không coi ready là đã xong B.
-  - prediction false eligibility: đúng trạng thái model phát triển; không sửa true.
-  - Workflow xanh/API 200/Wazuh báo sent: cần receipt và phép thử tác dụng thật.
-  - Account đăng nhập thất bại: kiểm password, firewall, lockout, SID và mã lỗi;
-    chưa đủ bằng chứng khóa nếu chỉ thấy một dòng 4625 hoặc timeout.
-  - C2 kết nối thất bại: kiểm server còn sống và VM đối chứng; timeout đơn lẻ
-    có thể do đường mạng/service, không tự chứng minh firewall đã chặn đúng.
-  - Sau TTL chưa hồi phục: ca FAIL/ROLLBACK_FAILED; giữ console/journal và dùng
-    đúng lệnh cứu hộ của release B. Không làm bài mới cho tới khi baseline được phục hồi.
-
-F. CHECKLIST KIÊN TRẢ LỜI KHI BÀN GIAO
-====================================
-  [ ] Mốc source/model/release, hostname/IP/Agent ID đúng; thông tin không đoán.
-  [ ] A1 report và A4 MODEL_SMOKE_PASS đã có, hoặc nêu lỗi cụ thể còn tồn tại.
-  [ ] Đã có executor/live integration hay CHƯA CÓ: ghi đúng tình trạng.
-  [ ] SYSTEM canary/rollback/protected targets đã được kiểm trước hành động.
-  [ ] AR-01/02/03/04 có kết quả từng ca; giữ cả false positive/false negative.
-  [ ] Mỗi hành động liên kết được event -> model -> operation -> endpoint -> rollback.
-  [ ] Gửi lặp/mất kết nối/reboot/mục tiêu bị bảo vệ có kết quả thật.
-  [ ] Sau test không còn lease/rule/user bị giữ sai trạng thái; dịch vụ lab bình thường.
-  [ ] Gói evidence + checksum và bảng file từ từng VM, không có secret.
-  [ ] Kết luận ghi đúng phạm vi lab và các ca đã thử, không nâng thành đánh giá độc lập.
-
-NGUỒN CHÍNH THỨC VÀ FILE ĐỐI CHIẾU
-=================================
-Source pin phần A:
-https://github.com/lethinhlord/Repo/tree/3c8e7b5aa672036e32d10764018c1a26f4e3c96b
-Docker runner:
-https://github.com/lethinhlord/Repo/tree/3c8e7b5aa672036e32d10764018c1a26f4e3c96b/docs/development-runtime
-Lab preflight:
-https://github.com/lethinhlord/Repo/tree/3c8e7b5aa672036e32d10764018c1a26f4e3c96b/docs/lab-response
-Wazuh Windows AR mặc định (không giả định Linux disable-account có sẵn trên Windows):
-https://documentation.wazuh.com/current/user-manual/capabilities/active-response/default-active-response-scripts.html
-Wazuh 4.14.9 API: kết quả dispatch là sent, không phải endpoint đã APPLIED:
-https://raw.githubusercontent.com/wazuh/wazuh/v4.14.9/framework/wazuh/active_response.py
-Wazuh 4.14.9 netsh; kiểm đúng phiên bản inventory, không lấy giao thức main mới:
-https://raw.githubusercontent.com/wazuh/wazuh/v4.14.9/src/active-response/netsh.c
-Microsoft Get-LocalUser / Disable-LocalUser:
-https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.localaccounts/get-localuser
-https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.localaccounts/disable-localuser
-Microsoft firewall rule/address filter:
-https://learn.microsoft.com/en-us/powershell/module/netsecurity/get-netfirewallrule
-https://learn.microsoft.com/en-us/powershell/module/netsecurity/get-netfirewalladdressfilter
-Microsoft Event 4625 và bảng mã lỗi:
-https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4625
-
-Trang current có thể thay đổi; phiên bản cài thực tế, commit, image ID và receipt
-của phiên lab là căn cứ đối chiếu. Tài liệu này không cam kết một hệ thống không
-bao giờ lỗi; quy trình yêu cầu phát hiện lỗi, giữ bằng chứng và hoàn tác đúng.
+KIÊN - TRIỂN KHAI VÀ NGHIỆM THU AUTO RESPONSE TRÊN LAB 4 VM
+Nguồn phát hành: lab-response-v1.0.0 | cập nhật 28/11/2026
+
+1. KẾT QUẢ BÀN GIAO VÀ GIỚI HẠN
+
+Bộ companion nối native telemetry mới -> model đã lưu -> quyết định/risk -> n8n
+-> Windows SYSTEM executor -> receipt và rollback TTL. Code, Dockerfile, workflow
+n8n, model và bốn feature smoke rows đều nằm trong GitHub. Không cần chép code
+từ laptop Thịnh, thu lại 48 TRAIN, train lại, làm lại pilot collection hay thêm
+VM thứ năm. Cần nghiệm thu native mới trên đúng Windows lab. Không cài executor
+hoặc thử chặn/khóa trên laptop cá nhân của Thịnh.
+
+Bốn VM vẫn là Kali, Windows 11, Wazuh/SOC và Suricata. SOC có thể dùng chung IP
+với Wazuh manager. Không cần Domain Controller: account action dùng SID tài khoản
+local đã enroll. Giữ nguyên collector, API cũ và n8n đang phục vụ lab. Companion
+dùng project Compose/state riêng, không reset Git checkout cũ.
+
+Model: development-20261127T154124Z; schema features-v5-http-v1.
+SHA-256 chính xác của byte docs/lab-response/assets/model.tar.gz:
+1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0
+Model vẫn có automation_eligible=false và deployment_eligible=false. Quyền thực
+thi do chủ lab cho phép trong phạm vi enrollment, không phải chứng nhận model
+production. 48 run cũ đều là TRAIN; chưa có validation/test độc lập. Bốn smoke
+rows chỉ kiểm load/inference; không đưa chúng vào kênh live dispatch.
+
+Phân biệt authority trong bằng chứng (AI_AUTO_LAB là AUTO trong phạm vi lab):
+- AI_AUTO_LAB: chỉ C2, incident native mới đủ điều kiện và mode LAB_AUTHORIZED.
+- HUMAN_APPROVED: incident account thật có SID native, operator duyệt cụ thể.
+- FUNCTIONAL_TEST: operator thử block_ip/disable_account/quarantine; không tính
+  là model tự phát hiện và phản ứng.
+Quarantine là phép thử chức năng thủ công trong bản này. API200, n8n xanh, task
+Registered hay receipt APPLIED chỉ là software/OS readback. Phải có probe độc
+lập trước/trong/sau TTL mới xác nhận tác động thật. Component tests, Docker smoke
+và Windows mock không chứng nhận VM Kiên. Chưa có endpoint evidence thì ghi
+CHƯA NGHIỆM THU ENDPOINT; T0-T4 và FARR UNKNOWN.
+
+2. CHUẨN BỊ QUYỀN, MẠNG VÀ THƯ MỤC
+
+Ubuntu SOC cần user bình thường có quyền Docker, Git, Python3.10+, OpenSSL, CA
+hệ thống, Docker Engine và Compose v2. Kiểm tra trước, không thay Docker/n8n
+đang chạy của lab:
+
+  git --version
+  python3 --version
+  openssl version
+  docker version
+  docker compose version
+  timedatectl status
+  docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}'
+
+Nếu thiếu công cụ cơ bản trên Ubuntu:
+
+  sudo apt-get update
+  sudo apt-get install -y git python3 openssl ca-certificates curl
+
+Chỉ với Ubuntu mới CHƯA có Docker/containerd/n8n, có thể cài từ apt repository
+chính thức (đối chiếu https://docs.docker.com/engine/install/ubuntu/):
+
+  sudo install -m 0755 -d /etc/apt/keyrings
+  sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  sudo chmod a+r /etc/apt/keyrings/docker.asc
+  . /etc/os-release
+  printf 'Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/docker.asc\n' "${UBUNTU_CODENAME:-$VERSION_CODENAME}" "$(dpkg --print-architecture)" | sudo tee /etc/apt/sources.list.d/docker.sources > /dev/null
+  sudo apt-get update
+  sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  sudo systemctl start docker
+  sudo usermod -aG docker "$(id -un)"
+
+Đăng xuất/đăng nhập lại, kiểm docker version và docker compose version không sudo.
+Nếu đã có Docker/containerd/n8n thì bỏ qua nhánh cài mới này, không uninstall/
+upgrade stack hiện có. Docker group là quyền quản trị host; chỉ cấp user lab.
+Chỉ sudo cài hệ thống; bootstrap/build/compose chạy bằng user sở hữu bundle.
+Không sudo bootstrap. Guide này dùng n8n/network hiện có, không tự dựng n8n khác.
+
+Đồng bộ UTC cả bốn VM. Lưu timedatectl status trên Linux, w32tm /query /status
+và [DateTime]::UtcNow.ToString('o') trên Windows. Nếu clock sai, sửa trước khi
+thu baseline; không sửa timestamp native trong JSON để qua guard.
+
+Windows: Windows11 workstation, Windows PowerShell5.1 64-bit elevated, Task
+Scheduler đang chạy; có NetSecurity/LocalAccounts/ScheduledTasks; cả ba firewall
+profile đã bật. Kiểm curl.exe --version: actor cần curl7.84+ có --rate; nếu thiếu
+thì cập nhật curl qua kênh phần mềm Windows được lab cho phép trước, không bỏ
+guard hoặc đổi actor. Kali HTTP server cần Python3.11+ (python3 --version).
+Cần Sysmon Event1/3, Windows Security được Wazuh thu và Suricata
+EVE HTTP/flow/counter tới native Archives manager. Service Running chưa chứng
+minh đủ coverage. Cần console VM để quan sát/khắc phục nếu management bị lỗi.
+
+Windows IPv4 phải tĩnh, không phụ thuộc DHCP renewal trong quarantine. Service
+và probe quản trị dùng IP URL. Profile sinh ra chỉ giữ outbound TCP8443 tới SOC
+và TCP1514 tới Wazuh. DNS/RDP/WinRM không nằm trong các channel này. Nếu Wazuh
+thực tế dùng UDP1514 hoặc có management dependency khác, không thử quarantine
+với profile sai; phải review/enroll đúng trước. Không tắt firewall/GPO/execution
+policy để ép phép thử PASS.
+
+Lấy network của container n8n hiện có trên SOC:
+
+  read -r -p 'Tên container n8n đang chạy: ' N8N_CONTAINER
+  docker inspect "$N8N_CONTAINER" --format '{{json .NetworkSettings.Networks}}'
+  docker network ls
+
+Ghi đúng network dùng chung vào docker_network; network phải đã tồn tại và chỉ
+có container lab tin cậy. Host publish HTTPS8443 trên IP SOC; HTTP8080 chỉ trong
+network Docker cho n8n, không publish ra LAN. Không đổi 8080/API cũ. Cho phép
+Windows/Wazuh tới SOC TCP8443 qua network/firewall lab, không mở Internet.
+Kiểm network ACL/hypervisor hoặc DOCKER-USER phù hợp: Docker published ports có
+thể đi vòng rule UFW; bind IP private không tự thay kiểm soát đường truy cập.
+
+3. LẤY ĐÚNG SOURCE TỪ GITHUB
+
+Chỉ thực hiện sau khi tag lab-response-v1.0.0 đã công bố. Nếu thiếu tag, dừng và
+báo người bàn giao; không tự chuyển main/tag collector. Tạo checkout riêng ở vị
+trí chưa tồn tại, không git reset/pull trong collector cũ:
+
+  umask 022
+  export LAB_TAG='lab-response-v1.0.0'
+  export LAB_CODE="$HOME/datn-lab-response-v1.0.0"
+  test ! -e "$LAB_CODE" || { echo 'Checkout đã có; chọn thư mục mới'; exit 1; }
+  git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE"
+  cd "$LAB_CODE"
+  git rev-parse HEAD
+  git rev-parse "$LAB_TAG^{commit}"
+  git status --short
+  sha256sum docs/lab-response/assets/model.tar.gz
+
+Hai SHA commit phải trùng và đối chiếu SHA release người bàn giao công bố. Ghi
+SHA vào hồ sơ; git status sạch; archive SHA đúng phần1. Không load pickle nguồn
+khác/bỏ kiểm SHA. Umask022 để code đọc được bởi UID runtime; bootstrap tự tạo
+private bundle bằng umask077. Code là public, enrollment là private.
+
+Trên Windows dùng Git clone cùng tag vào thư mục mới. Chưa có Git thì tải source
+ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.0.zip
+và giải nén; không tải từng script từ main. Nếu có Git, PowerShell có thể clone:
+
+  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.0'
+  if (Test-Path -LiteralPath $WinSource) { throw 'Source đã tồn tại; chọn directory mới' }
+  git clone --branch lab-response-v1.0.0 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
+  if ($LASTEXITCODE -ne 0) { throw 'Clone không thành công; không dùng source khác' }
+  git -C $WinSource rev-parse HEAD
+
+Mở Windows PowerShell5.1 elevated64-bit, đặt đúng đường dẫn nguồn đã lấy:
+
+  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.0 trên Windows'
+  $Inventory = Join-Path $env:USERPROFILE ('Desktop\datn-endpoint-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
+  & (Join-Path $Repo 'docs\lab-response\Get-EndpointInfo.ps1') -OutputPath $Inventory
+  Get-Content -LiteralPath $Inventory
+  Get-LocalUser | Select-Object Name,SID,Enabled,PrincipalSource
+  Get-LocalGroupMember -SID 'S-1-5-32-544' | Select-Object Name,SID
+  Get-ExecutionPolicy -List
+
+Inventory chỉ đọc. Dùng hostname/IP và SID thật của account datn_lab01/02/03.
+Chỉ enroll account local lab Enabled, không Administrators, không service/task;
+không account người dùng thật. Không cần tạo DC/đổi mật khẩu theo guide này.
+Mật khẩu probe nhập tương tác, không chat/commandline/screenshot/GitHub. Nếu
+policy chặn script, giải quyết signing/policy được lab cho phép; không Bypass.
+
+Trên Wazuh manager:
+
+  hostname
+  ip -brief address
+  sudo /var/ossec/bin/agent_control -l
+  sudo /var/ossec/bin/wazuh-control info
+  sudo test -r /var/ossec/logs/archives/archives.json
+
+Chọn agent_name Windows/Suricata đúng inventory, không all/000/agent SOC. Thiếu
+JSON Archives hoặc nguồn thì sửa thu native theo quy trình lab trước; không đổi
+alerts.json thành Archives giả.
+
+4. SINH ENROLLMENT RIÊNG TRÊN SOC
+
+Terminal user bình thường tại $LAB_CODE:
+
+  export LAB_ROOT="$HOME/datn-lab-private-$(date -u +%Y%m%dT%H%M%SZ)"
+  export LAB_ENROLL="$HOME/datn-lab-enrollment-$(date -u +%Y%m%dT%H%M%SZ).json"
+  cp docs/lab-response/deploy/enrollment.example.json "$LAB_ENROLL"
+  chmod 600 "$LAB_ENROLL"
+  nano "$LAB_ENROLL"
+
+Thay TẤT CẢ 10.90/SID ví dụ bằng giá trị thật:
+- soc_ip: IP SOC companion/n8n, có thể bằng wazuh_ip.
+- windows_ip/wazuh_ip/sensor_ip: ba VM thật, phải phân biệt nhau.
+- endpoint_id: ID ổn định; hostname: computer name Windows thật.
+- windows_agent_name/suricata_agent_name: đúng tên agent Wazuh.
+- allowed_ips: peer được phép block, thường Kali HTTP; loại mọi IP Windows/SOC/
+  Wazuh/Suricata/management. Không CIDR/0.0.0.0/Internet.
+- allowed_account_sids: SID local lab thật; protected_account_sids: SID bảo vệ.
+- enabled_actions: chỉ action được phép trong block_ip/disable_account/quarantine.
+- ttl_seconds: số nguyên60..900, gợi ý300 đủ thời gian đo.
+- docker_network: tên vừa lấy bằng docker inspect, không đoán từ ví dụ.
+
+  python3 docs/lab-response/deploy/bootstrap.py --enrollment "$LAB_ENROLL" --output "$LAB_ROOT"
+  cat "$LAB_ROOT/prepared.json"
+
+Phải PREPARED_SHADOW. Ghi riêng policy_sha256 và ca_certificate_sha256 để đối
+chiếu khi cài Windows. Không cat service.json vào transcript/chat. LAB_ROOT phải
+ngoài checkout, mới hoàn toàn; bootstrap từ chối ghi đè. Giữ private root0700,
+config/key0600, owner user bundle. Không sudo bootstrap/chmod777. CA signing key
+không vào runtime, không chuyển Windows/Wazuh, không commit.
+
+Lấy các biến public dùng operator CLI:
+
+  export LAB_ENDPOINT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["endpoint_id"])' "$LAB_ROOT/enrollment.json")"
+  export LAB_PEER="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["allowed_ips"][0])' "$LAB_ROOT/enrollment.json")"
+  export LAB_WINDOWS_AGENT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["windows_agent_name"])' "$LAB_ROOT/enrollment.json")"
+  read -r -p 'SID local lab thật muốn thử, đã enroll (để trống nếu không thử account): ' LAB_SID
+  export LAB_SID
+
+Chọn đúng peer khi nhiều allowlist entries. Terminal mới phải đặt LAB_CODE và
+LAB_ROOT về đường dẫn đã ghi, cd LAB_CODE; không bootstrap lại để lấy biến hoặc
+đổi credential đang active.
+
+5. BUILD VÀ SMOKE MODEL, KHÔNG DISPATCH
+
+  docker build -f docs/lab-response/deploy/Dockerfile -t datn-lab-response:20261128 .
+  docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --pids-limit 128 --memory 1g --cpus 2 \
+    --tmpfs /tmp:rw,noexec,nosuid,size=64m --entrypoint python \
+    datn-lab-response:20261128 /app/docs/development-runtime/predict.py \
+    --archive /app/docs/lab-response/assets/model.tar.gz \
+    --sha256 1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0 \
+    --records /app/docs/lab-response/assets/smoke.jsonl
+
+Phải exit0, DEVELOPMENT_INFERENCE_COMPLETE, record_count4, cả account/c2,
+model_version đúng, hai eligibility false. Lưu output riêng. Bốn feature rows
+không phải live; không nhập 48 TRAIN vào action/forwarder. Không đổi model/
+threshold/feature để buộc prediction dương.
+
+6. THU BASELINE BENIGN MỚI TRƯỚC KÊNH LIVE
+
+Trước capture, trên Kali dùng checkout riêng cùng tag như phần3. Server vô hại
+đã có trong GitHub, không chạy shell command/C2 bên ngoài; chỉ /beacon GET/POST
+với payload giới hạn. IP Kali phải là peer allowed_ips, không IP protected.
+Tại terminal Kali (port8081 phải còn trống, không dừng listener đang có):
+
+  read -r -p 'Đường dẫn checkout tag trên Kali: ' TRAFFIC_CODE
+  cd "$TRAFFIC_CODE"
+  read -r -p 'IP private Kali peer thật: ' TRAFFIC_PEER
+  read -r -p 'IP private Windows thật: ' TRAFFIC_WINDOWS
+  read -r -p 'IP private SOC thật: ' TRAFFIC_SOC
+  umask 077
+  export TRAFFIC_LOG="$HOME/datn-http-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+  python3 docs/lab-response/traffic/lab_http_server.py --bind "$TRAFFIC_PEER" --port 8081 \
+    --allow-client "$TRAFFIC_WINDOWS" --allow-client "$TRAFFIC_SOC" --log "$TRAFFIC_LOG"
+
+Giữ server và raw log này chạy suốt baseline/acceptance/TTL. Chỉ Windows và SOC
+được gọi; không bind0.0.0.0 hoặc dùng endpoint Internet. Nếu8081 đã dùng, review
+listener hiện tại và kế hoạch port trước, không kill/đổi port âm thầm.
+
+Chờ mọi lease cũ rollback xong, dừng attack generator. Trên Wazuh manager dùng
+cùng source tag (clone riêng như phần3 nếu khác SOC). Chọn thư mục private đã tồn
+tại; file output phải chưa có:
+
+  read -r -p 'Đường dẫn tuyệt đối mới cho baseline-only.jsonl: ' BASELINE_CAPTURE
+  sudo python3 docs/lab-response/deploy/capture-baseline.py --seconds 180 --output "$BASELINE_CAPTURE"
+
+Trong180 giây tạo hoạt động benign thật, đủ history đúng lab: đăng nhập local/
+SMB thành công bằng TẤT CẢ account lab cần enroll từ đúng source; HTTP benign
+tới peer/port định dùng bằng CÙNG client process image dự kiến dùng live. Nếu live
+actor của catalog development hiện tại là curl.exe được khởi tạo bởi Windows
+PowerShell. Baseline phải có các curl.exe mới cùng image/peer/port, không chỉ
+Invoke-WebRequest trong powershell.exe. Trong180giây capture, tại Windows mở
+PowerShell64-bit, dùng actor benign cùng server vừa mở:
+
+  $Repo = Read-Host 'Đường dẫn checkout tag trên Windows'
+  $TrafficPeer = Read-Host 'IP Kali peer đúng enrollment'
+  $TrafficPort = 8081
+  $BaselineTrafficOut = Join-Path $env:USERPROFILE ('Desktop\datn-baseline-traffic-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
+  & (Join-Path $Repo 'docs\lab-response\traffic\Invoke-LabTraffic.ps1') `
+    -PeerIp $TrafficPeer -Port $TrafficPort -Profile benign `
+    -RunNonce ('baseline_'+[Guid]::NewGuid().ToString('N')) -OutputPath $BaselineTrafficOut
+
+Benign profile8request GET,POST,POST,GET,GET,POST,POST,GET và gaps2,2,10,2,2,10,2.
+Payload là dữ liệu vô hại tại lab. Kiểm từng HTTP result/log thật, không gọi
+profile benign là đã approved nếu có lỗi hoặc có activity tấn công xen vào.
+
+Process phải mới và có Sysmon1/3/5 khi kết thúc, parent/process timestamps khớp,
+Suricata HTTP/
+flow/counters và Windows Security native trong Archives. Chỉ enroll history
+legitimate quan sát được; không bịa successful logon, DNS/port/history để qua gate.
+Không chạy brute force/beacon demo/functional action trong capture. Xem capture
+và xác nhận benign bằng người vận hành; tool không tự biết ý định người chạy.
+
+Phải CAPTURED_REQUIRES_BENIGN_REVIEW, records>0. Log xoay/truncate/JSON lỗi/không
+record: giữ .partial, tìm nguyên nhân, thu file mới; không nối file cũ/retimestamp.
+Transfer nguyên byte qua SSH/SFTP xác thực tới SOC. Nếu SOC chung Wazuh, copy
+local; owner phải user bundle, mode0600. Ví dụ khi source local cần sudo đọc:
+
+  read -r -p 'Đường dẫn capture đã review hiện có trên SOC: ' SOC_BASELINE_CAPTURE
+  sudo sha256sum "$SOC_BASELINE_CAPTURE"
+  sudo install -o "$(id -un)" -g "$(id -gn)" -m 0600 "$SOC_BASELINE_CAPTURE" "$LAB_ROOT/baseline-only.jsonl"
+  sha256sum "$LAB_ROOT/baseline-only.jsonl"
+
+Hash source/đích phải trùng. Nếu file đã transfer đúng tên đích thì chỉ kiểm
+owner/mode/hash, không copy file lên chính nó. Không chmod toàn Archives public.
+Dùng builder gốc của repository trong image đã build:
+
+  docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint python \
+    --mount "type=bind,src=$LAB_ROOT,dst=/private" \
+    datn-lab-response:20261128 -m scripts.enroll_context_baseline \
+    --capture /private/baseline-only.jsonl --output /private/context-baseline.json \
+    --revision "LIVE-ENROLL-$(date -u +%Y%m%dT%H%M%SZ)" --ttl-hours 24 \
+    --windows-agent "$LAB_WINDOWS_AGENT" --approved-enrollment
+
+Phải ENROLLED. Giữ context-baseline.json và sibling context-captures/<source_sha256>.jsonl
+đúng hash; không chỉ chuyển snapshot. Tất cả phải đọc được bằng UID bundle;
+không đổi UID Compose. Baseline hết hạn: thu/review revision mới và runtime state
+mới, bảo toàn state cũ. Không sửa valid_until. Đổi model/policy/source/baseline
+cần kế hoạch enrollment mới bảo toàn endpoint lease/journal, không tái dùng state
+để bỏ binding. File gốc capture giữ nguyên để đối chiếu.
+
+7. KHỞI ĐỘNG COMPANION RIÊNG
+
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response \
+    -f docs/lab-response/deploy/compose.yaml config --quiet
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response \
+    -f docs/lab-response/deploy/compose.yaml up -d --build
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response \
+    -f docs/lab-response/deploy/compose.yaml logs --tail 50
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" ready
+
+Phải khởi động SHADOW. ready trả control state/heartbeat endpoint, chưa chứng
+minh source/baseline COMPLETE hay tác động. Chưa cài endpoint thì ready=false
+là đúng. Không arm chỉ vì /health200. Network thiếu: kiểm đúng tên; không tạo
+network khác khiến n8n không tới được. Permission lỗi: sửa owner/UID/mode, không
+root runtime/chmod777. Port8443 bận: tìm dịch vụ dùng nó, không dừng stack cũ.
+
+8. CÀI WINDOWS EXECUTOR VÀ FORWARDER WAZUH
+
+Bundle là cấu hình lab riêng, không phải yêu cầu offline code từ Thịnh. Từ SOC
+chuyển CHỈ $LAB_ROOT/windows qua kênh xác thực tới thư mục riêng trên Windows.
+Có endpoint token/policy/public CA và copy scripts từ đúng GitHub checkout.
+Không chuyển service.json/ca.key/operator key/ingest key. Ghi fingerprint CA từ
+prepared.json qua kênh riêng, đối chiếu tại Windows. PowerShell5.1 elevated64-bit
+trên console Windows lab:
+
+  $Bundle = Read-Host 'Đường dẫn windows bundle riêng đã nhận'
+  $CaSha = Read-Host 'ca_certificate_sha256 đã đối chiếu độc lập từ SOC'
+  Get-FileHash -LiteralPath (Join-Path $Bundle 'ca.crt') -Algorithm SHA256
+  & (Join-Path $Bundle 'Install-Executor.ps1') `
+    -EnrollmentPath (Join-Path $Bundle 'endpoint.json') `
+    -CaCertificatePath (Join-Path $Bundle 'ca.crt') -ExpectedCaSha256 $CaSha
+  Get-ScheduledTask -TaskName 'DATN-LabResponse-*' | Select-Object TaskName,State
+
+Installer kiểm hostname/policy/CA, tạo protected ProgramData root, enroll public
+CA vào trust store, kiểm canary SYSTEM thật rồi mới đăng ký worker/watchdog.
+Phải INSTALLED/canary passed. Không Bypass/skipTLS. Root/task cũ hoặc cài lỗi giữa
+chừng: giữ artifact/task/journal, dừng trước arm và review tại console; không
+xóa root để cài lại. Resolve signing/execution policy theo quy trình lab.
+
+Trên Wazuh manager dùng cùng source tag. Nếu khác SOC, chuyển CHỈ $LAB_ROOT/
+forwarder qua SSH/SFTP xác thực; chung máy thì dùng local. Ở checkout đúng tag:
+
+  read -r -p 'Đường dẫn tuyệt đối forwarder bundle tại manager: ' FORWARDER_BUNDLE
+  sudo bash docs/lab-response/deploy/install-forwarder.sh "$FORWARDER_BUNDLE"
+  sudo systemctl status datn-lab-forwarder.service --no-pager
+  sudo journalctl -u datn-lab-forwarder.service -n 30 --no-pager
+
+Account riêng đọc Archives qua group wazuh, config0600, HTTPS CA+HMAC/nonce.
+Không đọc được logs: sửa quyền group native, không chmod logs public. Cần
+FORWARDER_STARTED và BATCH_ACKNOWLEDGED khi có record mới. Lần đầu ở EOF không
+replay lịch sử. Giữ checkpoint/pending khi mạng lỗi; rotation/truncate/JSON lỗi
+cần review. Không xóa checkpoint/restart liên tục để bỏ record. Enrollment đã
+có sẽ từ chối cài đè; không xóa /etc hoặc /var/lib để ép installer chạy lại.
+
+COMPLETE còn cần watermark nguồn do manager ký gửi qua HTTPS/HMAC: forwarder
+đã đọc và được ACK tới EOF, không pending/partial, healthy và cùng stream bắt
+đầu trước bucket. Tại lúc finalize, EOF proof phải được quan sát sau close của
+window+grace và còn mới trong15giây; các heartbeat thường gửi mỗi5giây. Khoảng
+trống heartbeat>15giây, thay stream, rotation/truncate hoặc unhealthy làm window
+liên quan review/PARTIAL. Timer bucket hết không tự chứng minh manager đã gửi
+hết log. Watermark trễ/thiếu thì giữ live:transport_watermark_unproven; không
+tự sửa COMPLETE. Rotation/JSON lỗi tạo REVIEW_REQUIRED và marker durable, dừng
+forwarder; không xóa marker/checkpoint hoặc restart im lặng để nhảy EOF mới.
+Sửa nguyên nhân và review/preserve stream trước khi nghiệm thu window mới.
+
+Sau forwarder bắt đầu, mở MỘT CỬA SỔ Windows PowerShell5.1 64-bit MỚI cho hoạt
+động live/probe. Shell có từ trước EOF có thể mất Sysmon Event1 creation proof
+và dẫn tới PARTIAL dù Event3 mới có. Ghi thời điểm mở shell; giữ source/code
+variables bằng cách nhập lại trong shell mới, không cần chạy lại installer.
+
+Trên SOC:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" ready
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" state
+
+Endpoint ready=true, policy hash đúng, heartbeat mới. Lỗi thì xem protected
+executor-events.log, canary/task/TLS/port/UTC tại Windows; không gửi endpoint.json
+hoặc service.json vào chat. First startup bucket300giây là PARTIAL/review; không
+coi nó là cơ sở dispatch AUTO.
+
+9. NỐI N8N HIỆN CÓ
+
+Trong n8n hiện tại import GitHub file docs/lab-response/n8n/lab-response.json.
+Workflow DATN Lab Live Response ban đầu inactive; giữ workflow collector cũ.
+Tạo credential Header Auth tên DATN Lab Workflow:
+  Name: Authorization
+  Value: Bearer <credentials.workflow từ private service.json tại SOC>
+Đọc/copy token bằng editor riêng tại SOC, chỉ dán vào credential store n8n.
+Không chat/Code node/body/URL/log/screenshot, không export credential kèm workflow.
+Chọn credential trên node Evaluate and dispatch lab decisions. URL phải là
+http://lab-autoresponse:8080/v1/workflow/tick, chỉ trong Docker network tin cậy.
+Không Ignore SSL Issues, không đổi Windows/forwarder sang HTTP.
+
+Chạy Manual acceptance khi SHADOW: tick xác thực thành công, có execution ID và
+không tạo AI_AUTO_LAB. DNS lab-autoresponse lỗi thì kiểm network, không dùng IP public
+hoặc publish8080. Chưa publish schedule trước functional/rollback probes đạt.
+Sau đó publish/activate workflow theo giao diện n8n để schedule mỗi10giây; ghi
+execution ID thật. API thành công không thay independent functional proof.
+
+10. PROBE ĐỘC LẬP TRƯỚC/TRONG/SAU TTL
+
+Từng action một; chờ ROLLED_BACK và probe phục hồi trước action tiếp. Các lệnh
+FUNCTIONAL_TEST được phép trong SHADOW để nghiệm thu worker, chưa cần arm AUTO.
+Ghi operation_id/created_at/expires_at. Timeout không gửi lại test ngay: operation
+đầu có thể đã tạo; đọc state/lease trước khi quyết định intent mới.
+
+Dùng server /beacon trên Kali đã mở ở phần6, giữ nó và access log suốt TTL.
+Không khởi động listener khác hoặc dừng server giữa phép thử. Server/traffic
+profile chỉ tạo dữ liệu vô hại trong lab, không tự chứng minh model malicious.
+
+Trong cửa sổ Windows PowerShell MỚI sau forwarder, chạy trên console:
+
+  $Repo = Read-Host 'Đường dẫn source tag trên Windows'
+  $Evidence = Join-Path $env:USERPROFILE ('Desktop\datn-response-evidence-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))
+  New-Item -ItemType Directory -Path $Evidence -ErrorAction Stop | Out-Null
+  $PeerUrl = Read-Host 'URL peer Kali đã kiểm tra, dạng http://IP:8081/beacon'
+  $ServiceOrigin = Read-Host 'HTTPS origin IP SOC đúng enrollment, dạng https://IP:8443'
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  function Test-LabPaths([string]$Phase) {
+    foreach ($Entry in @(@{name='peer';url=$PeerUrl},@{name='management';url=($ServiceOrigin+'/health')})) {
+      $at=[DateTime]::UtcNow.ToString('o')
+      try {
+        $response=Invoke-WebRequest -UseBasicParsing -DisableKeepAlive -TimeoutSec 5 -Uri $Entry.url -ErrorAction Stop
+        $result='HTTP '+[string]$response.StatusCode
+      } catch {
+        $result='FAILED '+$_.Exception.GetType().Name
+      }
+      "$at phase=$Phase path=$($Entry.name) result=$result" | Tee-Object -FilePath (Join-Path $Evidence 'http-probes.log') -Append
+    }
+  }
+  Test-LabPaths BEFORE
+
+BEFORE peer/management đều phải200. BEFORE fail thì DURING fail chưa chứng minh
+block. Dùng IP trực tiếp và lab không cấu hình proxy chuyển hướng; xác minh
+request tới đúng peer bằng Kali access log. DisableKeepAlive yêu cầu kết nối mới;
+CA đã enroll, không skipTLS. Khi block peer, healthy management control vẫn200.
+Probe Invoke-WebRequest ở đây kiểm tra chức năng endpoint; nó không thay thế
+baseline curl.exe của live actor/model. Chạy functional probes riêng case,
+không trộn vào bucket live dùng để kết luận AI_AUTO_LAB.
+
+Đồng thời trên SOC kiểm server Kali vẫn sống, để loại trừ server/network peer
+bị lỗi thay vì Windows bị chặn. Server phần6 đã allow đúng source SOC. Lặp lại
+BEFORE/DURING/AFTER, lưu UTC/output/exit status vào hồ sơ private:
+
+  date -u +%FT%TZ
+  curl --noproxy '*' --connect-timeout 3 --max-time 5 --fail --silent --show-error \
+    --header 'Connection: close' --output /dev/null --write-out 'SOC-to-peer HTTP %{http_code}\n' \
+    "http://${LAB_PEER}:8081/beacon"
+  printf 'curl_exit=%s\n' "$?"
+
+Trong block_ip Windows->peer phải fail trong khi SOC->cùng peer vẫn200 và
+Windows->SOC HTTPS8443 vẫn200. Thiếu control thì kết luận tác động UNKNOWN.
+
+10.1 Chặn IP chức năng
+
+Trên SOC:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" test --endpoint "$LAB_ENDPOINT" --action block_ip --target "$LAB_PEER"
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" state
+
+Đợi APPLIED; Windows chạy Test-LabPaths DURING: peer phải fail, management200;
+Kali không còn request mới từ probe. Rule tồn tại không đủ. Sau expires_at và
+scheduler có cơ hội chạy (ghi độ trễ thật), Test-LabPaths AFTER: peer200,
+management200, operation ROLLED_BACK, rule của operation không còn. Không ghi
+phục hồi chỉ vì thời gian TTL đã hết.
+
+10.2 Khóa account local và fresh logon probe
+
+Chuẩn bị SMB share vô hại đã cho phép account lab, đúng mật khẩu. Share phải
+hoạt động BEFORE. Cấu hình SMB thuộc lab; guide không mở share/đổi quyền/mật khẩu
+toàn máy. Trên Kali nếu thiếu smbclient:
+
+  sudo apt-get install -y smbclient
+  read -r -p 'Hostname Windows thật từ inventory: ' SMB_HOST
+  read -r -p 'IP Windows thật: ' SMB_IP
+  read -r -p 'Tên share lab vô hại đã cấp quyền: ' SMB_SHARE
+  read -r -p 'Tên account local lab được enroll: ' SMB_USER
+  date -u +%FT%TZ
+  smbclient "//$SMB_IP/$SMB_SHARE" -U "$SMB_HOST\$SMB_USER" -c 'ls'
+
+Nhập ĐÚNG mật khẩu ở prompt; không %password/-U user%password. Mỗi smbclient là
+session mới và thoát sau ls. Existing session/drive mapping không phải proof:
+Disable-LocalUser có thể chưa cắt session đã xác thực. Không đổi sai password để
+làm fail giả. Sau BEFORE thành công, SOC gọi đúng SID của SMB_USER:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" test --endpoint "$LAB_ENDPOINT" --action disable_account --target "$LAB_SID"
+
+Đợi APPLIED; gọi lại smbclient cùng user/password trong TTL, fresh session phải
+bị từ chối; Windows Security native ghi lý do phù hợp disabled account. Sau TTL
+fresh session phải thành công, account về Enabled ban đầu, ROLLED_BACK. Lưu UTC,
+stdout/stderr/exit status không chứa password; Get-LocalUser chỉ bổ sung readback.
+Account trước đó Disabled/admin/service/task hoặc không biết mật khẩu: không
+thử. Không coi lỗi routing/share hoặc quyền truy cập có từ BEFORE là containment.
+
+10.3 Quarantine chức năng, hai management channel
+
+Chỉ sau block/account rollback, có console VM, Windows IP tĩnh và Wazuh TCP1514
+đúng. Worker từ chối enabled nonlocal/GPO rules hay block rules nó không sở hữu
+an toàn; giữ REFUSED, không xóa GPO/rule để ép chạy. Chụp profiles/rules trước.
+BEFORE: Test-LabPaths BEFORE_QUARANTINE200, agent Wazuh Active đúng ID từ inventory.
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" test --endpoint "$LAB_ENDPOINT" --action quarantine --target "$LAB_ENDPOINT"
+
+DURING: peer/unallowed data traffic mới fail, HTTPS8443 vẫn200, heartbeat worker
+vẫn mới. Đồng thời manager phải tiếp tục nhận native event/keepalive mới từ đúng
+agent qua TCP1514; nhãn Active lưu cũ chưa đủ proof. Thiếu event mới thì ghi
+UNKNOWN management preservation. Không dựa DNS/RDP/WinRM được bảo toàn vì policy
+này không enroll chúng. Sau TTL peer trở lại, management tốt, original profiles/
+enabled allow rules phục hồi đúng, receipt ROLLED_BACK. Lưu cả evidence hai channel.
+
+10.4 Duplicate, protected scope, worker interruption
+
+Trong lease FUNCTIONAL_TEST đang APPLIED, gọi cùng test target lần nữa: phải
+refuse lease trùng, không rule/expiry mới. Re-delivery cùng operation_id phải
+giữ payload/expiry và không thêm mutation. Chụp state/journal trước/sau. Không
+đổi operation_id để lách lease hoặc thay operation UNKNOWN.
+
+Dùng labctl test block_ip với --target là IP SOC/Wazuh/Windows/Suricata đã đối
+chiếu, rồi peer ngoài allowlist: phải HTTP400/403 và không mutation. SID ngoài
+allowlist hoặc action không enroll cũng phải từ chối. Không đưa protected target
+vào allowlist để nhận job. Không suy guard đã hoạt động nếu không có request và
+kết quả từ chối thật.
+
+Sau một block functional mới APPLIED, ghi expires_at; ở Windows console:
+
+  Stop-ScheduledTask -TaskName 'DATN-LabResponse-Executor'
+
+Chỉ dừng worker; KHÔNG dừng Task Scheduler/watchdog/rollback task. Chờ TTL,
+AFTER probe phải phục hồi dù worker dừng. Kiểm journal/task local. Sau đó:
+
+  Start-ScheduledTask -TaskName 'DATN-LabResponse-Executor'
+
+Receipt ROLLED_BACK có thể chỉ tới SOC khi worker chạy lại. Đối chiếu local
+journal/probe; receipt trễ không đồng nghĩa rollback trễ. Nếu chưa phục hồi,
+ghi ROLLBACK_FAILED/UNKNOWN, ngừng thử mới, dùng console quản trị theo original
+journal. Không xóa journal/tasks, không báo rollback chỉ vì đã hết TTL.
+
+11. AI_AUTO_LAB C2 VÀ ASSISTED ACCOUNT BẰNG NATIVE MỚI
+
+Chỉ sau phần10 cần thiết đã đạt, lease đều ROLLED_BACK, baseline còn hạn/capture
+đúng hash, endpoint ready, nguồn thực tế đủ. Trên SOC:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" arm
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" state
+
+Phải mode LAB_AUTHORIZED. Publish/activate n8n schedule mỗi10giây. Arm không tự
+chứng nhận telemetry COMPLETE. Lấy mốc UTC tại SOC:
+
+  date -u +%FT%TZ
+  python3 -c 'import datetime,time; t=(int(time.time())//300+1)*300; print("Next full bucket start UTC:",datetime.datetime.fromtimestamp(t,datetime.timezone.utc).isoformat()); print("Earliest close plus 60s UTC:",datetime.datetime.fromtimestamp(t+360,datetime.timezone.utc).isoformat())'
+
+Đợi tới ranh giới bucket5phút UTC kế tiếp; mở cửa sổ Windows PowerShell5.1 64-bit
+MỚI sau forwarder EOF và sau ranh giới, rồi tạo native activity trong bucket đầy
+đủ đó. Process đã có từ trước EOF thiếu creation proof có thể PARTIAL. Đợi bucket
+đóng + grace60giây + tick n8n; không hứa chạy ngay sẽ có AUTO tức thì. Shell mới tạo parent cho các curl.exe mới; chính curl.exe là process image
+cần history benign, không phải suy từ tên powershell.exe. Giữ parent/process
+lifetime timestamps đầy đủ. Feature selected_features_parent_verified trong
+dữ liệu development có thể bằng0; không sửa input/guard để ép thành1. Quan sát
+native evidence thực tế.
+
+Dùng hoạt động C2 lab được chủ lab cho phép tới đúng Kali HTTP peer/port enrolled.
+GET/POST và process image phải phù hợp history legitimate đã review ở phần6.
+Không dùng runner collection cũ có IP10.40 hardcode cho lab đã đổi địa chỉ,
+không mở lại lifecycle run TRAIN/pilot để lấy event. Không dùng raw cũ, không
+upload feature, không đổi timestamp. Không gọi FUNCTIONAL_TEST rồi ghi AUTO.
+
+Đầu tiên dành MỘT bucket đầy đủ cho benign live, riêng baseline đã đóng. Trong
+cửa sổ Windows PowerShell64-bit MỚI sau mốc start UTC vừa tính:
+
+  $Repo = Read-Host 'Đường dẫn source tag trên Windows'
+  $TrafficPeer = Read-Host 'IP Kali peer đúng enrollment'
+  $BenignOut = Join-Path $env:USERPROFILE ('Desktop\datn-live-benign-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
+  & (Join-Path $Repo 'docs\lab-response\traffic\Invoke-LabTraffic.ps1') `
+    -PeerIp $TrafficPeer -Port 8081 -Profile benign `
+    -RunNonce ('benign_'+[Guid]::NewGuid().ToString('N')) -OutputPath $BenignOut
+
+Chờ bucket đóng+60giây+tick, đọc state và raw log để ghi benign outcome/FARR.
+Nếu benign tạo action không mong muốn, disarm, đo/khôi phục TTL và review lỗi;
+không che action đó hoặc chạy jitter chồng lên lease.
+
+Sau benign đã đóng, không lease đang active, chọn bucket5phút UTC đầy đủ KHÁC.
+Mở Windows PowerShell64-bit MỚI sau start của bucket đó, chạy jitter:
+
+  $Repo = Read-Host 'Đường dẫn source tag trên Windows'
+  $TrafficPeer = Read-Host 'IP Kali peer đúng enrollment'
+  $JitterOut = Join-Path $env:USERPROFILE ('Desktop\datn-live-jitter-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
+  & (Join-Path $Repo 'docs\lab-response\traffic\Invoke-LabTraffic.ps1') `
+    -PeerIp $TrafficPeer -Port 8081 -Profile jitter `
+    -RunNonce ('jitter_'+[Guid]::NewGuid().ToString('N')) -OutputPath $JitterOut
+
+Jitter giữ8request GET/POST luân phiên, gaps3,10,2,8,3,10,2 theo tcp-api catalog,
+POST512/1024byte, response512byte. Chỉ payload vô hại, không chạy malware/C2
+ngoài lab. Actor giữ curl process theo workflow đã duyệt và ghi UTC/result
+thật; không tự gán detection/containment thành công. Từng output phải là file
+mới và được giữ nguyên. BEFORE functional probe thực hiện ngoài actor bucket;
+không thêm probe/test khác vào bucket live rồi xem feature đã không bị ảnh hưởng.
+
+Bản này chỉ tự động block_ip khi đồng thời: incident mới/finalized, đúng schema,
+observation_quality COMPLETE, context AVAILABLE và capture proof hợp lệ, không
+review reason; asset/target enrolled; executor SYSTEM canary/heartbeat mới; model
+prediction dương, probability>=0.90 và risk>=0.65(default); >=2 nguồn native độc
+lập quan sát được; destination/history/evidence_refs đúng; không OOD ngoài support
+development. Wazuh là transport, không được đếm như nguồn thứ hai. TI hiện UNKNOWN,
+không giả benign/malicious để cộng điểm. Không hạ floor/bỏ OOD/bịa coverage.
+
+Đọc state sau khi bucket/grace đóng: giữ incident_id, native references/features,
+probability/prediction/reasons, n8n execution ID và authority của operation.
+Gọi HTTP nhiều lần không bảo đảm model dương: prediction thấp/OOD/thiếu nguồn/
+history thì đúng là ASSISTED/review, giữ kết quả và chưa kết luận AUTO đạt. Khi
+AI_AUTO_LAB thật xuất hiện, độc lập BEFORE/DURING/AFTER với peer và management control
+như phần10.1. Không chụp n8n xanh thay proof containment.
+
+Nếu chưa có C2 native đủ điều kiện thì phần executor FUNCTIONAL_TEST có thể đã
+đạt riêng, còn AI_AUTO_LAB vẫn CHƯA NGHIỆM THU; không sửa feature để lấp phần thiếu.
+
+Incident account luôn cần người duyệt. Đọc state, đối chiếu SID thật trong native
+evidence/account_target_sids và allowlist lab. Các gate khác vẫn phải đạt; không
+đoán username từ alert. Trên SOC:
+
+  read -r -p 'incident_id account native thật cần duyệt: ' ACCOUNT_INCIDENT
+  read -r -p 'SID native đã đối chiếu và enroll: ' ACCOUNT_SID
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" approve-account --incident "$ACCOUNT_INCIDENT" --sid "$ACCOUNT_SID"
+
+Authority phải HUMAN_APPROVED, không AI_AUTO_LAB. Phê duyệt không làm record thiếu
+prerequisite thành hợp lệ; API từ chối thì xem reasons. Account thường chỉ có
+Windows Security, chưa đủ hai nguồn AUTO; nhánh assisted ghi điều này, không bịa
+nguồn thứ hai. Dùng fresh SMB sessions với đúng mật khẩu và TTL như phần10.2.
+
+Kết thúc visit hoặc có bất thường:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" disarm
+
+Deactivate schedule n8n và kiểm SHADOW. Disarm hủy AUTO còn QUEUED/chưa giao;
+lease đã áp dụng vẫn phải rollback local tới khi xác nhận. Không docker down/xóa state trước khi thu receipt
+và xác nhận mọi action đã phục hồi.
+
+12. EVIDENCE, T0-T4, FARR VÀ LỖI KHÔNG ĐƯỢC BỎ QUA
+
+Tạo hồ sơ riêng ngoài Git checkout tại SOC:
+
+  umask 077
+  export LAB_EVIDENCE="$HOME/datn-response-evidence-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -m 700 "$LAB_EVIDENCE"
+  git rev-parse HEAD > "$LAB_EVIDENCE/source-commit.txt"
+  sha256sum docs/lab-response/assets/model.tar.gz > "$LAB_EVIDENCE/model.sha256"
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" export --output "$LAB_EVIDENCE/control-state.json"
+
+Trên Windows PowerShell elevated, dùng source/bundle đã review, các biến phần10:
+
+  & (Join-Path $Repo 'docs\lab-response\windows\Get-ExecutorEvidence.ps1') -OutputPath (Join-Path $Evidence 'executor-evidence.json')
+  Get-ChildItem -LiteralPath $Evidence -File | Get-FileHash -Algorithm SHA256 | Format-Table Path,Hash -AutoSize
+
+Get-ExecutorEvidence xuất policy/canary/task/operation journal, không token
+endpoint. Vẫn là private evidence, không tự được phép public. Chuyển nguyên byte
+qua kênh lab xác thực. Thu thêm n8n execution ID/time/outcome không credential,
+probe UTC trước/trong/sau, native Security/Sysmon/Suricata/Archives references,
+Kali access log và healthy control. Raw event liên quan giữ private. Không công
+khai full Archives/state. Nếu cần snapshot SQLite: chỉ copy sau disarm, leases
+rollback và dừng service an toàn; không copy DB đang ghi thiếu WAL rồi xem là
+đầy đủ. CLI export đã hỗ trợ, không cần tự sửa DB để xuất evidence.
+
+Giữ đúng định nghĩa T0-T4 của kế hoạch dự án; ghi UTC và evidence liên kết:
+- T0: bắt đầu activity tấn công/case native tại nguồn, không lúc mở terminal.
+- T1: incident finalized/feature sẵn sàng sau bucket+grace, có timestamp thật.
+- T2: model/risk decision được ghi, dùng decision.decided_at khi có, nối
+  incident_id/n8n_execution_id/authority; không dùng receipt action thay decision.
+- T3: yêu cầu action được controller tạo/dispatch, dùng job.requested_at float
+  Unix UTC khi có; đây chưa phải action đã có tác động trên Windows.
+- T4: probe độc lập đầu tiên xác nhận tác động chức năng, healthy control tốt.
+- TR: rollback OS readback/journal; TR_VERIFY: probe độc lập xác nhận phục hồi.
+Rollback là mốc bổ sung, không đổi ý nghĩa T4 thành rollback. job.created_at là
+Unix giây nguyên phục vụ TTL; không dùng nó thay requested_at khi tính latency
+subsecond vì làm tròn có thể tạo độ trễ âm giả. Nếu thiếu timestamp decision/
+request chính xác thì T2/T3 UNKNOWN; không suy từ API200, n8n xanh hay receipt.
+Nếu không có action request thì T3/T4 không áp dụng, không gán bằng lúc tick.
+
+Báo model latency T2-T1, dispatch latency T3-T2, effect latency T4-T3 và end-to-end
+T4-T0 khi đủ evidence. Có thể báo thêm incident delay T1-T0; aggregation5phút+
+grace là độ trễ thật. Rollback lag là TR_VERIFY-expires_at. Ghi TR riêng để thấy
+OS readback so với khôi phục thực, clock uncertainty và interval giữa probes.
+Actor output có process starts/ends/PIDs/status nhưng gồm local hold transfers;
+đo thời gian HTTP bằng server JSONL started_at/ended_at, nối run_nonce+sequence,
+không xem cả vòng đời curl/local read là thời gian HTTP hoặc T4 tác động.
+
+FARR của kế hoạch là số AUTO response sai / tổng số AUTO response, KHÔNG lấy
+tổng benign windows làm mẫu số. Đếm operation_id duy nhất có authority
+AI_AUTO_LAB trong phạm vi/thời gian đã khai báo; không đếm lại mỗi tick/retry.
+Báo số nguyên tử/mẫu trước tỷ lệ, ghi rõ phiên bản theo request/dispatch hay
+theo tác động thực. Với request/dispatch, job yêu cầu sai dù executor từ chối
+vẫn là lỗi quyết định; báo outcome refused/cancelled/expired riêng. Với tác động,
+chỉ gọi đã tác động khi có functional probe, không suy từ APPLIED. Không trộn
+hai mẫu số rồi gọi chung một FARR. Ground truth sai/đúng phải có evidence case,
+không lấy prediction của model làm nhãn tự xác nhận.
+
+Mẫu số AUTO=0 thì FARR UNKNOWN, không0%. Báo cả AUTO chưa phân loại/UNKNOWN và
+thiếu probe; không giấu chúng trong excluded để ra0%. Nếu UNKNOWN làm tử số
+chưa xác định thì tỷ lệ điểm cũng UNKNOWN. FUNCTIONAL_TEST/HUMAN_APPROVED không
+thuộc tử hoặc mẫu AUTO. Ít mẫu không đủ tuyên bố ngoài lab/production-ready.
+
+Chỉ số bổ sung khác tên: benign-incident false-response rate = số benign windows
+đủ điều kiện có wrong AUTO dispatch / tổng benign windows đủ điều kiện đã quan
+sát; khai báo unit endpoint/family/window, báo UNKNOWN/review/excluded và phạm
+vi quan sát. Chỉ số này hữu ích cho benign live acceptance nhưng KHÔNG phải
+FARR ở trên. Không có benign window đủ điều kiện thì chỉ số bổ sung UNKNOWN.
+
+Các lỗi phải giữ evidence và xử lý rõ:
+- TLS/CA/SAN/expiry: đối chiếu fingerprint public, IP, UTC, hạn cert; không -k,
+  Ignore SSL hoặc thay HTTPS thành HTTP.
+- HTTP401/403: kiểm đúng role credential tại máy riêng, không gửi token lên chat.
+- Timeout/UNKNOWN sau test/approve: đọc state theo operation_id trước intent mới;
+  rollback local không phụ thuộc operator nhận được HTTP reply.
+- Missing/stale baseline, coverage/history/OOD/review: sửa native source/baseline
+  mới đã review; không backdate/xóa guard/đổi model/replay TRAIN.
+- APPLIED nhưng probe không đổi: giữ FAIL/UNKNOWN, xem routing/proxy/session cũ/
+  GPO. OS readback không thay tác động thực.
+- Forwarder pending: giữ checkpoint/raw bytes và retry; log rotation/truncate/
+  invalid JSON cần review, không bỏ record im lặng.
+- ROLLBACK_FAILED/quá TTL chưa phục hồi: disarm/ngừng action mới, giữ console,
+  task/original journal, khắc phục đúng phần sở hữu; không xóa state/task.
+- Installer nửa chừng/root cũ: không reinstall/xóa lease. Quản trị viên review
+  trạng thái thật trước upgrade; guide không có cleanup toàn máy.
+
+Trước chia sẻ evidence, kiểm không có service.json, windows/endpoint.json,
+forwarder.json, compose.env, ca.key/server.key, private SSH key, bearer token,
+password SMB/n8n hay credential export. Không tar nguyên LAB_ROOT lên GitHub.
+Raw telemetry/danh tính/policy giữ riêng; tạo bản sanitized khi có yêu cầu và
+được review. Tại SOC lập hash hồ sơ:
+
+  find "$LAB_EVIDENCE" -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$LAB_EVIDENCE/SHA256SUMS"
+
+Biên bản kết thúc ghi commit/tag/model SHA, mapping4VM, policy/CA fingerprints,
+mode cuối; từng case authority và operation/incident/execution IDs, BEFORE/
+DURING/AFTER thật, rollback thật, từng gate, T0-T4/FARR hoặc UNKNOWN, lỗi và giới
+hạn còn lại. Chỉ nghiệm thu chức năng có đủ bằng chứng thật; eligibility của
+development model giữ false.

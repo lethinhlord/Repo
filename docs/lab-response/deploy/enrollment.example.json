@@ -1,0 +1,16 @@
+{
+  "soc_ip": "10.90.0.2",
+  "windows_ip": "10.90.0.3",
+  "wazuh_ip": "10.90.0.4",
+  "sensor_ip": "10.90.0.5",
+  "endpoint_id": "lab-win11",
+  "hostname": "WIN11-TARGET",
+  "windows_agent_name": "WIN11-TARGET",
+  "suricata_agent_name": "NET-SENSOR",
+  "allowed_ips": ["10.90.0.9"],
+  "allowed_account_sids": ["S-1-5-21-111-222-333-1001"],
+  "protected_account_sids": [],
+  "ttl_seconds": 300,
+  "enabled_actions": ["block_ip", "disable_account", "quarantine"],
+  "docker_network": "datn-week2-soar"
+}

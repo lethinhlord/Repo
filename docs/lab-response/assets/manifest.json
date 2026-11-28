@@ -1,0 +1,48 @@
+{
+  "model_version": "development-20261127T154124Z",
+  "model_archive_sha256": "1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0",
+  "schema": "features-v5-http-v1",
+  "scope": "LAB_DEVELOPMENT_FUNCTIONAL_DEMONSTRATION_ONLY",
+  "automation_eligible": false,
+  "deployment_eligible": false,
+  "smoke_origin": "Four sanitized feature rows from existing TRAIN, one per family/label; no independent accuracy claim",
+  "smoke_rows": 4,
+  "smoke_sha256": "dd85f39396679428716ab5b3b562980b0f364a89156b29b3b5d607889a19e64f",
+  "archive_text_audit": [
+    {
+      "path": "development-model/development_model.joblib",
+      "size": 250034,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "development-model/eda_train.json",
+      "size": 9067,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "development-model/feature_schema.json",
+      "size": 13011,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "development-model/metadata.json",
+      "size": 1766,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "development-model/metrics_development.json",
+      "size": 28456,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "evidence/development-training.log",
+      "size": 194044,
+      "credential_pattern_hits": 0
+    },
+    {
+      "path": "evidence/development-experiment-summary.json",
+      "size": 566,
+      "credential_pattern_hits": 0
+    }
+  ]
+}

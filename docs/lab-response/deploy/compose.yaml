@@ -1,0 +1,64 @@
+services:
+  lab-autoresponse:
+    image: datn-lab-response:20261128
+    build:
+      context: ${CODE_ROOT}
+      dockerfile: docs/lab-response/deploy/Dockerfile
+    user: "${LAB_UID}:${LAB_GID}"
+    environment:
+      LAB_CONFIG: /private/service.json
+      CONTEXT_BASELINE_PATH: /private/context-baseline.json
+      PYTHONPATH: /app:/app/docs/lab-response
+    ports:
+      - "${LAB_BIND_IP}:8443:8443"
+    volumes:
+      - type: bind
+        source: ${LAB_ROOT}/service.json
+        target: /private/service.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/server.crt
+        target: /private/server.crt
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/server.key
+        target: /private/server.key
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/context-baseline.json
+        target: /private/context-baseline.json
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/context-captures
+        target: /private/context-captures
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/state
+        target: /state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/sources.yaml
+        target: /app/config/supplemental-sources.yaml
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    restart: unless-stopped
+    networks:
+      lab:
+        aliases: [lab-autoresponse]
+networks:
+  lab:
+    external: true
+    name: ${LAB_NETWORK}
