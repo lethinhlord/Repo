@@ -4,8 +4,10 @@
 [Kiên - AutoResponse.txt](Ki%C3%AAn%20-%20AutoResponse.txt).
 Tài liệu bao gồm lấy code/model từ GitHub, cấu hình riêng tại lab, baseline native
 mới, Docker, Windows SYSTEM executor, Wazuh forwarder, n8n, kiểm chứng tác động
-và khôi phục TTL. Release nguồn là `lab-response-v1.0.0`; chỉ dùng sau khi tag
+và khôi phục TTL. Release nguồn là `lab-response-v1.0.1`; chỉ dùng sau khi tag
 đã được công bố và kiểm tra SHA của checkout.
+Nếu SOC-AI chưa có n8n, làm phần3A của hướng dẫn: cài ngay trên SOC-AI, lưu volume
+bền vững và dùng cùng bridge với model. Không cần tìm container có sẵn ở máy khác.
 
 Companion cung cấp `block_ip`, `disable_account` và `quarantine` trên đúng Windows
 đã enroll. C2 đủ điều kiện có thể tạo `AI_AUTO_LAB`; account cần phê duyệt theo incident

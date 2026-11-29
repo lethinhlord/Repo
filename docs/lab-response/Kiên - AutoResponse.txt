@@ -1,5 +1,5 @@
 KIÊN - TRIỂN KHAI VÀ NGHIỆM THU AUTO RESPONSE TRÊN LAB 4 VM
-Nguồn phát hành: lab-response-v1.0.0 | cập nhật 29/11/2026
+Nguồn phát hành: lab-response-v1.0.1 | cập nhật 29/11/2026
 
 1. KẾT QUẢ BÀN GIAO VÀ GIỚI HẠN
 
@@ -12,8 +12,10 @@ hoặc thử chặn/khóa trên laptop cá nhân của Thịnh.
 
 Bốn VM vẫn là Kali, Windows 11, Wazuh/SOC và Suricata. Mẫu enrollment trong bản
 này đặt SOC chung máy và IP với Wazuh manager. Không cần Domain Controller: account action dùng SID tài khoản
-local đã enroll. Giữ nguyên collector, API cũ và n8n đang phục vụ lab. Companion
-dùng project Compose/state riêng, không reset Git checkout cũ.
+local đã enroll. Giữ nguyên collector/API và n8n nếu đã có. Khi SOC-AI chưa có
+n8n, cài container n8n ngay trên SOC-AI theo phần3A; không cần thêm VM. Companion
+dùng project Compose/state riêng, không reset Git checkout cũ. soc_ip/wazuh_ip
+phải là địa chỉ thật của lab, chỉ đặt bằng nhau khi thực sự chung host.
 
 Model: development-20261127T154124Z; schema features-v5-http-v1.
 SHA-256 chính xác của byte docs/lab-response/assets/model.tar.gz:
@@ -70,7 +72,9 @@ chính thức (đối chiếu https://docs.docker.com/engine/install/ubuntu/):
 Nếu đã có Docker/containerd/n8n thì bỏ qua nhánh cài mới này, không uninstall/
 upgrade stack hiện có. Docker group là quyền quản trị host; chỉ cấp user lab.
 Chỉ sudo cài hệ thống; bootstrap/build/compose chạy bằng user sở hữu bundle.
-Không sudo bootstrap. Guide này dùng n8n/network hiện có, không tự dựng n8n khác.
+Không sudo bootstrap. Nếu đã có n8n thì dùng lại; nếu chưa có thì dùng nhánh cài
+mới phần3A sau khi lấy source GitHub. Chưa bootstrap/Executor trước khi chọn được
+Docker network cho n8n và companion trên cùng SOC-AI.
 
 Đồng bộ UTC cả bốn VM. Lưu timedatectl status trên Linux, w32tm /query /status
 và [DateTime]::UtcNow.ToString('o') trên Windows. Nếu clock sai, sửa trước khi
@@ -92,28 +96,41 @@ thực tế dùng UDP1514 hoặc có management dependency khác, không thử q
 với profile sai; phải review/enroll đúng trước. Không tắt firewall/GPO/execution
 policy để ép phép thử PASS.
 
-Lấy network của container n8n hiện có trên SOC:
+Kiểm tra n8n trên SOC-AI, gồm cả container đã dừng:
+
+  docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+  sudo ss -ltnp | awk 'NR == 1 || /:5678[[:space:]]/'
+  free -h
+  df -h /
+
+Nếu có container n8n, kiểm project/volume gốc; không tạo bản thứ hai hay reset dữ
+liệu. Lấy network của container hiện có và dùng nó cho cả companion:
 
   read -r -p 'Tên container n8n đang chạy: ' N8N_CONTAINER
   docker inspect "$N8N_CONTAINER" --format '{{json .NetworkSettings.Networks}}'
   docker network ls
 
+Nếu không có n8n như tình trạng SOC-AI hiện tại của Kiên, bỏ qua prompt tên
+container trên, lấy source phần3 rồi làm phần3A để tạo n8n/network mới. Không
+coi cổng8080 trống là thiếu n8n: 5678 là editor n8n, còn8080 là API nội bộ của
+lab-autoresponse. Ở bước này chưa bootstrap thì chưa có8080/8443 là bình thường.
+
 Ghi đúng network dùng chung vào docker_network; network phải đã tồn tại và chỉ
 có container lab tin cậy. Host publish HTTPS8443 trên IP SOC; HTTP8080 chỉ trong
-network Docker cho n8n, không publish ra LAN. Không đổi 8080/API cũ. Cho phép
+network Docker cho n8n, không publish ra LAN. Không đổi API cũ. Cho phép
 Windows/Wazuh tới SOC TCP8443 qua network/firewall lab, không mở Internet.
 Kiểm network ACL/hypervisor hoặc DOCKER-USER phù hợp: Docker published ports có
 thể đi vòng rule UFW; bind IP private không tự thay kiểm soát đường truy cập.
 
 3. LẤY ĐÚNG SOURCE TỪ GITHUB
 
-Chỉ thực hiện sau khi tag lab-response-v1.0.0 đã công bố. Nếu thiếu tag, dừng và
+Chỉ thực hiện sau khi tag lab-response-v1.0.1 đã công bố. Nếu thiếu tag, dừng và
 báo người bàn giao; không tự chuyển main/tag collector. Tạo checkout riêng ở vị
 trí chưa tồn tại, không git reset/pull trong collector cũ:
 
   umask 022
-  export LAB_TAG='lab-response-v1.0.0'
-  export LAB_CODE="$HOME/datn-lab-response-v1.0.0"
+  export LAB_TAG='lab-response-v1.0.1'
+  export LAB_CODE="$HOME/datn-lab-response-v1.0.1"
   test ! -e "$LAB_CODE" || { echo 'Checkout đã có; chọn thư mục mới'; exit 1; }
   git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE"
   cd "$LAB_CODE"
@@ -128,18 +145,18 @@ khác/bỏ kiểm SHA. Umask022 để code đọc được bởi UID runtime; bo
 private bundle bằng umask077. Code là public, enrollment là private.
 
 Trên Windows dùng Git clone cùng tag vào thư mục mới. Chưa có Git thì tải source
-ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.0.zip
+ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.1.zip
 và giải nén; không tải từng script từ main. Nếu có Git, PowerShell có thể clone:
 
-  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.0'
+  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.1'
   if (Test-Path -LiteralPath $WinSource) { throw 'Source đã tồn tại; chọn directory mới' }
-  git clone --branch lab-response-v1.0.0 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
+  git clone --branch lab-response-v1.0.1 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
   if ($LASTEXITCODE -ne 0) { throw 'Clone không thành công; không dùng source khác' }
   git -C $WinSource rev-parse HEAD
 
 Mở Windows PowerShell5.1 elevated64-bit, đặt đúng đường dẫn nguồn đã lấy:
 
-  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.0 trên Windows'
+  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.1 trên Windows'
   $Inventory = Join-Path $env:USERPROFILE ('Desktop\datn-endpoint-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
   & (Join-Path $Repo 'docs\lab-response\Get-EndpointInfo.ps1') -OutputPath $Inventory
   Get-Content -LiteralPath $Inventory
@@ -164,6 +181,98 @@ Trên Wazuh manager:
 Chọn agent_name Windows/Suricata đúng inventory, không all/000/agent SOC. Thiếu
 JSON Archives hoặc nguồn thì sửa thu native theo quy trình lab trước; không đổi
 alerts.json thành Archives giả.
+
+3A. CÀI N8N KHI SOC-AI CHƯA CÓ - LÀM TRƯỚC BOOTSTRAP/EXECUTOR
+
+Thực hiện trên SOC-AI, cùng Docker Engine sẽ chạy lab-autoresponse. Chọn một
+trong hai nhánh: đã có n8n thì dùng lại network ở phần2; chưa có thì cài theo
+các lệnh dưới. Không cài n8n trên Kali/Windows/Suricata để thay cho SOC-AI.
+
+Tài nguyên cho nhánh mới (ngân sách lab đề xuất, cần kiểm thực tế bằng free/df):
+- n8n Compose giới hạn1vCPU và1GiB RAM; volume SQLite lưu workflow, credential và
+  encryption key. Dịch vụ model hiện giới hạn2vCPU và1GiB RAM.
+- SOC-AI dành riêng nên có4vCPU,4GiB RAM và ít nhất10GiB disk còn trống; kiểm còn
+  khoảng2.5GiB RAM available trước khi chạy hai service. Đây không phải cấu hình
+  cấp cho Wazuh/Indexer. Nếu chung host Wazuh, giữ tài nguyên hiện có cho Wazuh
+  và dành thêm ngân sách trên; không giảm Wazuh xuống4GiB để nhường container.
+- Chỉ một n8n và workflow10giây trong phạm vi lab này; chưa cần PostgreSQL/Redis.
+  Khi thiếu tài nguyên thì tăng quota VM/giải phóng đúng tài nguyên đã biết,
+  không dừng Wazuh/Suricata hay giảm quality gate để chạy cho qua.
+
+Tại SOC-AI, user có quyền Docker, sau phần3 đã cd vào source tag mới:
+
+  cd "$LAB_CODE"
+  export LAB_NETWORK='datn-lab-soar'
+  export N8N_EDITOR_PORT=5678
+  if docker network inspect "$LAB_NETWORK" >/dev/null 2>&1; then
+    docker network inspect "$LAB_NETWORK" --format '{{.Driver}} {{json .Containers}}'
+  else
+    docker network create --driver bridge "$LAB_NETWORK"
+  fi
+
+Network phải là bridge cho lab, chỉ nối container tin cậy. Nếu trùng tên với
+network không thuộc lab, chọn tên mới rồi dùng cùng tên ở mọi lệnh/enrollment;
+không xóa network đó. Nếu5678 bị dịch vụ khác giữ thì chọn N8N_EDITOR_PORT=15678
+trước khi up và dùng đúng port mới cho health/SSH/browser, không kill dịch vụ cũ.
+
+  docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml config --quiet
+  docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml pull
+  docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml up -d
+  docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml ps
+  docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml logs --tail 40 n8n
+  curl --fail --show-error "http://127.0.0.1:$N8N_EDITOR_PORT/healthz/readiness"
+
+Lần đầu có thể cần30-90giây để migrate database; readiness phải HTTP200 trước
+khi tiếp tục. File Compose pin n8n2.44.6 cùng digest đã kiểm, không dùng latest.
+Nếu exit/OOM/TLS pull lỗi thì giữ log, kiểm RAM/disk/Docker/DNS; chưa bootstrap
+hay cài Executor để tránh chồng lỗi. Không cat/export credential hoặc config key.
+
+  N8N_CONTAINER="$(docker compose -p datn-lab-n8n -f docs/lab-response/deploy/n8n.compose.yaml ps -q n8n)"
+  docker inspect "$N8N_CONTAINER" --format '{{json .NetworkSettings.Networks}}'
+  docker inspect "$N8N_CONTAINER" --format '{{range .Mounts}}{{println .Type .Name .Destination}}{{end}}'
+
+Kết quả phải có LAB_NETWORK vừa tạo và volume tại /home/node/.n8n. N8n tự tạo
+encryption key ở lần đầu, lưu cùng database trong volume datn-lab-n8n_n8n_data.
+Giữ nguyên project datn-lab-n8n và volume qua restart/recreate. Không down -v,
+docker volume prune, xóa volume hay đổi encryption key: credential có thể mất/
+không giải mã được. Backup volume sau khi dừng n8n an toàn, gồm cả database và
+key, giữ riêng; không đưa backup này lên GitHub.
+
+Giao diện chỉ bind127.0.0.1 trên SOC-AI. Trên máy quản trị của Kiên mở terminal
+riêng và giữ SSH tunnel đang chạy (không chạy tunnel trên Windows TARGET):
+
+  $SocSsh = Read-Host 'SSH user@IP_SOC-AI thật'
+  $N8nPort = 5678
+  ssh -N -o ExitOnForwardFailure=yes -L "127.0.0.1:${N8nPort}:127.0.0.1:${N8nPort}" $SocSsh
+
+Nếu đã chọn15678 thì đổi N8nPort tương ứng. Kiểm host-key SSH theo lab. Mở Cốc
+Cốc/Chrome/Firefox tại http://localhost:5678 (hoặc port đã chọn), không URL IP SOC.
+Secure cookie vẫn bật; dùng literal localhost qua tunnel, không Safari/không
+chuyển secure cookie=false hoặc publish editor0.0.0.0 để né lỗi.
+
+Lần đầu màn hình yêu cầu tạo owner: Kiên tự tạo email/tài khoản quản trị và mật
+khẩu riêng. Repo không chứa tài khoản mặc định. Nếu thấy màn hình login thay
+vì setup thì volume đã có tài khoản; dùng tài khoản đó, không reset/xóa volume.
+Giữ credential n8n riêng. Hiện chưa import/publish workflow phản ứng vì chưa có
+workflow token; làm phần4 tới8 rồi import, chọn Header Auth và publish ở phần9.
+
+Trong enrollment phần4 đặt chính xác:
+
+  "docker_network": "datn-lab-soar"
+
+Hoặc tên đã chọn trong LAB_NETWORK. Companion đọc tên này thành LAB_NETWORK
+trong compose.env; n8n và model phải cùng network để tên lab-autoresponse phân
+giải tới container. Không cần mở8080 trên host. Nếu model vẫn chưa khởi động,
+chưa gọi được lab-autoresponse:8080 là bình thường; kiểm kết nối sau phần7/9.
+
+Nếu đã chạy source1.0.0 và Docker smoke trước đây: chỉ cập nhật source SOC-AI
+lên1.0.1 (checkout mới phần3), làm phần3A, rồi tiếp tục phần4. Script/model/
+Windows executor không đổi trong patch này; không cần thu data/train/pilot lại.
+Windows/Kali đã clone1.0.0 có thể giữ nguyên vì byte script không đổi; lần cài
+mới dùng1.0.1 cho đồng nhất. Không chuyển tag của collector đang thu dữ liệu.
+
+Nguồn cấu hình đối chiếu: https://docs.n8n.io/hosting/installation/server-setups/docker-compose/
+và https://docs.n8n.io/hosting/configuration/configuration-examples/encryption-key/.
 
 4. SINH ENROLLMENT RIÊNG TRÊN SOC
 

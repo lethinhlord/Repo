@@ -1,0 +1,45 @@
+# Optional first installation on the same Docker host as lab-autoresponse.
+# Run with a dedicated project: -p datn-lab-n8n. Never down --volumes on real data.
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:2.44.6@sha256:d02752c6ab446ae9db8deec2f9cc887c378f77cdcad31650814df936b7386dfb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${N8N_EDITOR_PORT:-5678}:5678"
+    environment:
+      TZ: UTC
+      GENERIC_TIMEZONE: UTC
+      NODE_ENV: production
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_LISTEN_ADDRESS: "0.0.0.0"
+      N8N_PROTOCOL: http
+      N8N_EDITOR_BASE_URL: "http://localhost:${N8N_EDITOR_PORT:-5678}/"
+      N8N_SECURE_COOKIE: "true"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: "100000"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    networks:
+      - lab
+volumes:
+  n8n_data:
+networks:
+  lab:
+    external: true
+    name: ${LAB_NETWORK:-datn-lab-soar}
