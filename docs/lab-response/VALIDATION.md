@@ -97,3 +97,29 @@ probe. Native automatic response is not declared operational without that eviden
 No additional collection of the existing 48 TRAIN runs or retraining is required to
 execute this deployment. Independent model validation/test remains uncollected;
 this release neither changes those scientific limits nor enables production eligibility.
+
+## First-install correction — lab-response-v1.0.1
+
+Kiên's SOC-AI had no n8n container or editor listener. Version1.0.0 assumed an
+existing deployment, so its handoff lacked the required first-install path.
+The correction adds a pinned standalone Compose deployment on SOC-AI, a persistent
+named volume, a shared external bridge, localhost-only editor access through SSH,
+first-owner setup and explicit resource budgeting. Model, collector, Windows executor,
+workflow and training processing sources are unchanged; no new VM or recollection is
+required for this correction.
+
+The actual `n8n.compose.yaml` passed `docker compose config --quiet`. The isolated
+`check-n8n.py` check completed **PASS_COMPONENTS_ONLY** with:
+
+- New volume requires first-owner setup; owner API setup succeeds.
+- Replacing the container retains the same encryption-key hash and database.
+- The retained encrypted Header Auth credential and workflow still execute.
+- The actual workflow resolves `lab-autoresponse` on the shared bridge and makes
+  an authenticated tick request to a component mock in SHADOW.
+
+The checker uses its own random project/volume/network and does not reconfigure
+existing n8n. Its CLI verifier uses a separate runner broker port5680 while the
+running editor retains5679. It does not prove browser UI login or native response.
+The guide requires Chromium/Firefox at literal `localhost` through SSH with secure
+cookies retained. Repository Ruff, diff checks and34 deployment/control regressions
+passed. An independent cross-model review found no concrete deployment blocker.
