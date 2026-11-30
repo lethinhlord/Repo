@@ -14,11 +14,13 @@ import ssl
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 FLAGS = dict(automation_eligible=False, deployment_eligible=False)
+ACCOUNT_APPROVAL_POLICY = "native-account-human-v1"
 TERMINAL = {"ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION"}
 RECEIPTS = {"PREPARED", "APPLIED", "ROLLED_BACK", "FAILED", "ROLLBACK_FAILED", "NO_MUTATION"}
 
@@ -121,6 +123,9 @@ class Control:
     def __init__(self, config, *, predictor, live):
         self.config, self.predictor, self.live = config, predictor, live
         self.lock = threading.RLock()
+        # Separate from the control DB lock: reject overlapping workflow requests
+        # instead of leaving multiple long-running finalize() calls queued.
+        self.tick_gate = threading.Lock()
         self.policies, self.policy_hashes = {}, {}
         credentials = config["credentials"]
         keys = [credentials[x] for x in ("operator", "workflow", "ingest")]
@@ -173,6 +178,12 @@ class Control:
                 at REAL, hash TEXT UNIQUE, body TEXT);
             CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at REAL,
                 event TEXT, body TEXT);
+            CREATE INDEX IF NOT EXISTS incidents_pending
+                ON incidents(processed,id);
+            CREATE INDEX IF NOT EXISTS jobs_endpoint_status_expiry
+                ON jobs(endpoint,status,expires);
+            CREATE INDEX IF NOT EXISTS receipts_operation
+                ON receipts(operation,id);
             CREATE UNIQUE INDEX IF NOT EXISTS incident_intent
                 ON jobs(json_extract(body,'$.incident_id'))
                 WHERE json_extract(body,'$.incident_id') IS NOT NULL;
@@ -229,6 +240,10 @@ class Control:
         with self.lock, self.db:
             if not self.policies or not all(self.endpoint_ready(key) for key in self.policies):
                 raise ValueError("fresh endpoint SYSTEM canary heartbeat required before arming")
+            if self.mode() != "LAB_AUTHORIZED":
+                self.db.execute(
+                    "INSERT OR REPLACE INTO settings VALUES ('armed_at',?)", (str(time.time()),)
+                )
             self.db.execute("UPDATE settings SET value='LAB_AUTHORIZED' WHERE key='mode'")
             self.audit("ARM", {"mode": "LAB_AUTHORIZED"})
             return {"mode": self.mode(), **FLAGS}
@@ -262,8 +277,13 @@ class Control:
                 # Preserve both observations in the audit; never keep delivering
                 # a queued decision based on superseded COMPLETE evidence.
                 self.db.execute("UPDATE settings SET value='SHADOW' WHERE key='mode'")
-                self._cancel_undelivered_auto(key)
+                self._cancel_undelivered_auto()
                 revoked = json.loads(canonical(record))
+                self.db.execute(
+                    "UPDATE jobs SET status='CANCELLED_UNDELIVERED' WHERE status='QUEUED' "
+                    "AND json_extract(body,'$.authority')='HUMAN_APPROVED' "
+                    "AND json_extract(body,'$.incident_id')=?", (key,),
+                )
                 revoked["incident"]["observation_quality"] = "PARTIAL"
                 revoked["incident"]["review_reasons"] = sorted(
                     set(
@@ -291,7 +311,7 @@ class Control:
                 (key, payload_hash, canonical(record).decode()),
             )
 
-    def _new_job(self, endpoint, action, target, authority, *, incident_id=None):
+    def _new_job(self, endpoint, action, target, authority, *, incident_id=None, approval=None):
         policy = self.policies.get(endpoint)
         if not policy or action not in policy["enabled_actions"]:
             raise ValueError("endpoint/action not enrolled")
@@ -337,6 +357,8 @@ class Control:
             requested_at=time.time(),
             **FLAGS,
         )
+        if approval is not None:
+            job["approval"] = approval
         self.db.execute(
             "INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
             (
@@ -360,36 +382,107 @@ class Control:
                 body["endpoint_id"], body["action"], body["target"], "FUNCTIONAL_TEST"
             )
 
+    def _account_record(self, key):
+        row = self.db.execute(
+            "SELECT body,decision,processed FROM incidents WHERE id=?", (key,)
+        ).fetchone()
+        if not row or not row["processed"] or not row["decision"]:
+            raise ValueError("account incident requires a completed workflow decision")
+        record, prior = json.loads(row["body"]), json.loads(row["decision"])
+        if (record["incident"]["family_hint"] != "account"
+                or prior.get("disposition") != "ASSISTED" or not prior.get("n8n_execution_id")):
+            raise ValueError("incident has no active assisted account decision")
+        return record, prior["n8n_execution_id"]
+
+    def _account_review(self, record, execution_id):
+        decision = self._evaluate(record)
+        reasons = set(decision["reasons"])
+        sources = decision["observed_sources"]
+        permitted = {"account_requires_operator_approval"}
+        if record.get("observed_sources") == ["windows_security"]:
+            permitted.update({"fewer_than_two_observed_sources", "risk_below_lab_floor"})
+        blockers = reasons - permitted
+        if "windows_security" not in sources:
+            blockers.add("missing_native_windows_security")
+        incident = record["incident"]
+        blockers.update(incident.get("review_reasons", []))
+        if record.get("closure_error") or record.get("quality_status") != "COMPLETE":
+            blockers.add("incomplete_evidence")
+        return dict(
+            **decision, approval_policy=ACCOUNT_APPROVAL_POLICY,
+            evidence_sha256=digest(record), snapshot_revision=record.get("snapshot_revision"),
+            account_target_sids=record.get("account_target_sids", []),
+            base_severity=incident.get("base_severity"), n8n_execution_id=execution_id,
+            approval_blockers=sorted(blockers),
+            requires_risk_acceptance="risk_below_lab_floor" in (reasons & permitted),
+        )
+
+    def review_account(self, body):
+        with self.lock:
+            return self._account_review(*self._account_record(body["incident_id"]))
+
+    def _account_snapshot_error(self, record, reviewed_hash):
+        """Hold live.lock across this check and the subsequent control DB commit."""
+        if digest(record) != reviewed_hash:
+            return "reviewed account evidence changed"
+        incident = record["incident"]
+        if self.live is None:
+            return "live:dispatch_proof_unavailable"
+        current, reason = self.live.dispatch_snapshot(
+            incident["incident_id"], instant(incident["start_time"])
+        )
+        if reason:
+            return reason
+        if (
+            not current or current.get("quality_status") != "COMPLETE"
+            or digest(current) != reviewed_hash
+        ):
+            return "live account snapshot no longer matches reviewed evidence"
+        if not -5 <= time.time() - instant(incident["end_time"]) <= 600:
+            return "incident_not_fresh"
+        return None
+
     def approve_account(self, body):
-        """Human approval binds the exact native SID observed in this incident."""
-        with self.lock, self.db:
-            row = self.db.execute(
-                "SELECT * FROM incidents WHERE id=?", (body["incident_id"],)
-            ).fetchone()
-            if not row:
-                raise ValueError("unknown incident")
-            record = json.loads(row["body"])
-            decision = self._evaluate(record)
-            permitted = {"account_requires_operator_approval", "fewer_than_two_observed_sources"}
-            if decision["family"] != "account" or set(decision["reasons"]) - permitted:
-                raise ValueError(
-                    "incident does not satisfy assisted account approval prerequisites"
-                )
-            if body["target"] not in record.get("account_target_sids", []):
+        with self.lock, self._try_live_lock() as acquired, self.db:
+            if not acquired:
+                raise ValueError("live:busy_retry_reviewed_approval")
+            record, execution_id = self._account_record(body["incident_id"])
+            reviewed_hash = body.get("evidence_sha256")
+            error = self._account_snapshot_error(record, reviewed_hash)
+            if error:
+                raise ValueError(error)
+            review = self._account_review(record, execution_id)
+            if review["approval_blockers"]:
+                blockers = ", ".join(review["approval_blockers"])
+                raise ValueError(f"account approval blocked: {blockers}")
+            if body["target"] not in review["account_target_sids"]:
                 raise ValueError("SID is not proven by native events in this incident")
+            consent = body.get("accept_single_source_risk", False)
+            if type(consent) is not bool or (review["requires_risk_acceptance"] and not consent):
+                raise ValueError("explicit single-source risk acceptance required")
             # One approved intent remains immutable even after rollback.
             prior = self.db.execute(
                 "SELECT body FROM jobs WHERE json_extract(body,'$.incident_id')=?",
                 (body["incident_id"],),
             ).fetchone()
             if prior:
-                return json.loads(prior["body"])
+                job = json.loads(prior["body"])
+                if (job["target"] != body["target"]
+                        or job.get("approval", {}).get("evidence_sha256") != reviewed_hash):
+                    raise ValueError("existing intent binds another SID or evidence revision")
+                return job
+            if not -5 <= time.time() - instant(record["incident"]["end_time"]) <= 600:
+                raise ValueError("incident_not_fresh")
             return self._new_job(
-                decision["endpoint_id"],
+                review["endpoint_id"],
                 "disable_account",
                 body["target"],
                 "HUMAN_APPROVED",
                 incident_id=body["incident_id"],
+                approval=dict(
+                    **review, operator_role="operator",
+                    accepted_single_source_risk=review["requires_risk_acceptance"] and consent,
+                ),
             )
 
     def _evaluate(self, record):
@@ -474,41 +567,151 @@ class Control:
             **FLAGS,
         )
 
+    def _armed_at(self):
+        row = self.db.execute("SELECT value FROM settings WHERE key='armed_at'").fetchone()
+        return float(row[0]) if row else None
+
+    @contextmanager
+    def _try_live_lock(self, required=True):
+        if self.live is None or not required:
+            yield True
+            return
+        acquired = self.live.lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self.live.lock.release()
+
+    def _live_auto_guard(self, record):
+        """Called under control lock and live lock, never from untrusted replay routes."""
+        if self.live is None:
+            return None  # isolated control tests only; production main always supplies live
+        armed_at = self._armed_at()
+        if self.mode() != "LAB_AUTHORIZED" or armed_at is None:
+            return "live:authorization_epoch_missing"
+        row = record["incident"]
+        if not row.get("start_time") or instant(row["start_time"]) < armed_at:
+            return "live:incident_precedes_arm"
+        if not -5 <= time.time() - instant(row["end_time"]) <= 600:
+            return "incident_not_fresh"
+        current, reason = self.live.dispatch_snapshot(row["incident_id"], armed_at)
+        if reason == "live:late_input_since_arm":
+            self.db.execute("UPDATE settings SET value='SHADOW' WHERE key='mode'")
+            self._cancel_undelivered_auto()
+            self.audit("AUTO_EPOCH_REVIEW_REQUIRED", {"reason": reason})
+            self.last_error = reason
+        if reason:
+            return reason
+        if digest(current) != digest(record):
+            self.accept_incident(current)
+            return "live:conflicting_closure"
+        if (
+            current.get("quality_status") != "COMPLETE"
+            or row.get("observation_quality") != "COMPLETE"
+        ):
+            return "incomplete_evidence"
+        if not -5 <= time.time() - instant(row["end_time"]) <= 600:
+            return "incident_not_fresh"
+        return None
+
     def tick(self, execution_id):
         if not isinstance(execution_id, str) or not 1 <= len(execution_id) <= 128:
             raise ValueError("n8n execution_id required")
-        if self.live:
-            for record in self.live.finalize():
-                self.accept_incident(record)
-        created = 0
-        with self.lock, self.db:
-            rows = self.db.execute("SELECT * FROM incidents WHERE processed=0").fetchall()
-            for row in rows:
-                decision = self._evaluate(json.loads(row["body"]))
-                decision["n8n_execution_id"] = execution_id
-                if self.mode() == "SHADOW":
-                    decision["reasons"].append("lab_shadow")
-                    decision["disposition"] = "ASSISTED"
-                if not decision["reasons"]:
-                    try:
-                        job = self._new_job(
-                            decision["endpoint_id"],
-                            decision["action"],
-                            decision["target"],
-                            "AI_AUTO_LAB",
-                            incident_id=row["id"],
-                        )
-                        decision["operation_id"] = job["operation_id"]
-                        created += 1
-                    except ValueError as error:
-                        decision["reasons"].append(str(error))
+        # A busy response is NOT evidence of a completed tick. It is deliberately
+        # explicit so n8n can record BUSY instead of accumulating blocked requests.
+        if not self.tick_gate.acquire(blocking=False):
+            return {"status": "BUSY", "jobs_created": 0, "processed": 0,
+                    "mode": self.mode(), **FLAGS}
+        try:
+            initial_mode = self.mode()
+            shadow_batch = initial_mode == "SHADOW"
+            if self.live:
+                records = self.live.finalize(max_windows=24, max_returns=64)
+                for record in records:
+                    self.accept_incident(record)
+                    self.live.acknowledge_finalized(record)
+            delivered_outcomes = len(records) if self.live else 0
+            created = 0
+            processed = 0
+            with self.lock, self.db:
+                if self.mode() != initial_mode:
+                    raise ValueError("mode changed during workflow tick; operator review required")
+                rows = self.db.execute(
+                    "SELECT * FROM incidents WHERE processed=0 ORDER BY id LIMIT 32"
+                ).fetchall()
+                for row in rows:
+                    record = json.loads(row["body"])
+                    decision = self._evaluate(record)
+                    decision["n8n_execution_id"] = execution_id
+                    if self.mode() == "SHADOW":
+                        decision["reasons"].append("lab_shadow")
                         decision["disposition"] = "ASSISTED"
-                self.db.execute(
-                    "UPDATE incidents SET decision=?,processed=1 WHERE id=?",
-                    (canonical(decision).decode(), row["id"]),
-                )
-                self.audit("DECISION", decision)
-        return {"jobs_created": created, "processed": len(rows), "mode": self.mode(), **FLAGS}
+                    if not decision["reasons"]:
+                        with self._try_live_lock() as acquired:
+                            if not acquired:
+                                break
+                            reason = self._live_auto_guard(record)
+                            if self.mode() != initial_mode:
+                                # A guard can disarm or persist a revocation. Never replace it.
+                                break
+                            if reason in {
+                                "live:dispatch_pending_raw",
+                                "live:dispatch_proof_unavailable",
+                            }:
+                                # Temporary transport/recovery condition: retry the decision
+                                # on a later tick, still subject to its original freshness.
+                                break
+                            if reason:
+                                decision["reasons"].append(reason)
+                                decision["disposition"] = "ASSISTED"
+                            else:
+                                try:
+                                    job = self._new_job(
+                                        decision["endpoint_id"],
+                                        decision["action"],
+                                        decision["target"],
+                                        "AI_AUTO_LAB",
+                                        incident_id=row["id"],
+                                    )
+                                    decision["operation_id"] = job["operation_id"]
+                                    created += 1
+                                except ValueError as error:
+                                    decision["reasons"].append(str(error))
+                                    decision["disposition"] = "ASSISTED"
+                            self.db.execute(
+                                "UPDATE incidents SET decision=?,processed=1 WHERE id=?",
+                                (canonical(decision).decode(), row["id"]),
+                            )
+                            self.audit("DECISION", decision)
+                            self.db.commit()
+                            processed += 1
+                        # At most one targeted native recheck per tick.
+                        if self.live is not None:
+                            break
+                        continue
+                    self.db.execute(
+                        "UPDATE incidents SET decision=?,processed=1 WHERE id=?",
+                        (canonical(decision).decode(), row["id"]),
+                    )
+                    self.audit("DECISION", decision)
+                    processed += 1
+                more_pending = bool(self.db.execute(
+                    "SELECT 1 FROM incidents WHERE processed=0 LIMIT 1"
+                ).fetchone())
+            return {
+                "status": "SHADOW_BATCH_APPLIED" if shadow_batch else "TICK_APPLIED",
+                "jobs_created": created,
+                "processed": processed,
+                "delivered_outcomes": delivered_outcomes,
+                "more_pending_decisions": more_pending,
+                # A zero here does not imply finalized source windows are exhausted.
+                "live_reconciliation_bounded": self.live is not None,
+                "mode": self.mode(),
+                **FLAGS,
+            }
+        finally:
+            self.tick_gate.release()
 
     def poll(self, endpoint, body):
         policy = self.policies.get(endpoint)
@@ -535,10 +738,48 @@ class Control:
                 "ORDER BY rowid LIMIT 8",
                 (endpoint, time.time(), self.mode()),
             ).fetchall()
-            self.db.executemany(
-                "UPDATE jobs SET status='DELIVERED' WHERE id=? AND status='QUEUED'",
-                [(row["id"],) for row in jobs],
+            recheck_live = self.live is not None and any(
+                json.loads(r["body"]).get("authority") in {"AI_AUTO_LAB", "HUMAN_APPROVED"}
+                for r in jobs
             )
+            with self._try_live_lock(recheck_live) as acquired:
+                deliverable = []
+                checked_auto = False
+                for job_row in jobs:
+                    job = json.loads(job_row["body"])
+                    if not acquired and job["authority"] in {"AI_AUTO_LAB", "HUMAN_APPROVED"}:
+                        continue
+                    if job["authority"] == "HUMAN_APPROVED":
+                        approval = job.get("approval", {})
+                        if approval.get("approval_policy") != ACCOUNT_APPROVAL_POLICY:
+                            continue
+                        try:
+                            record, _ = self._account_record(job["incident_id"])
+                        except ValueError:
+                            continue
+                        if self._account_snapshot_error(record, approval["evidence_sha256"]):
+                            continue
+                    if self.live is not None and job.get("authority") == "AI_AUTO_LAB":
+                        if checked_auto or self.mode() != "LAB_AUTHORIZED":
+                            continue
+                        checked_auto = True
+                        incident_row = self.db.execute(
+                            "SELECT body FROM incidents WHERE id=?", (job["incident_id"],)
+                        ).fetchone()
+                        reason = (self._live_auto_guard(json.loads(incident_row["body"]))
+                                  if incident_row else "live:dispatch_window_unavailable")
+                        if reason or time.time() >= job["expires_at"]:
+                            continue
+                    deliverable.append(job_row)
+                if self.mode() != "LAB_AUTHORIZED":
+                    deliverable = [r for r in deliverable
+                                   if json.loads(r["body"]).get("authority") != "AI_AUTO_LAB"]
+                jobs = [r for r in deliverable if json.loads(r["body"])["expires_at"] > time.time()]
+                self.db.executemany(
+                    "UPDATE jobs SET status='DELIVERED' WHERE id=? AND status='QUEUED'",
+                    [(row["id"],) for row in jobs],
+                )
+                self.db.commit()
         wire_fields = {
             "operation_id",
             "endpoint_id",
@@ -611,34 +852,48 @@ class Control:
         return {"accepted": True, "functional_verification": "NOT_INFERRED_FROM_RECEIPT"}
 
     def state(self):
+        # Snapshot controller rows under lock, then decode outside it.
+        # Preserve the existing full-export API contract.
         with self.lock:
-            return dict(
-                mode=self.mode(),
-                jobs=[
-                    {**json.loads(row["body"]), "status": row["status"]}
-                    for row in self.db.execute("SELECT * FROM jobs ORDER BY rowid")
-                ],
-                decisions=[
-                    json.loads(row["decision"])
-                    for row in self.db.execute(
-                        "SELECT decision FROM incidents WHERE decision IS NOT NULL"
-                    )
-                ],
-                receipts=[
-                    json.loads(row["body"]) for row in self.db.execute("SELECT body FROM receipts")
-                ],
-                endpoints={
-                    key: {
-                        "ready": self.endpoint_ready(key),
-                        "policy_sha256": self.policy_hashes[key],
-                    }
-                    for key in self.policies
-                },
-                last_error=self.last_error,
-                live=self.live.status() if self.live else None,
-                model=getattr(self, "model_identity", None),
-                **FLAGS,
-            )
+            mode = self.mode()
+            jobs = self.db.execute(
+                "SELECT body,status FROM jobs ORDER BY rowid"
+            ).fetchall()
+            decisions = self.db.execute(
+                "SELECT decision FROM incidents WHERE decision IS NOT NULL"
+            ).fetchall()
+            receipts = self.db.execute(
+                "SELECT body FROM receipts"
+            ).fetchall()
+            endpoints = {
+                key: {
+                    "ready": self.endpoint_ready(key),
+                    "policy_sha256": self.policy_hashes[key],
+                }
+                for key in self.policies
+            }
+            last_error = self.last_error
+            model = getattr(self, "model_identity", None)
+
+        return dict(
+            mode=mode,
+            jobs=[
+                {**json.loads(row["body"]), "status": row["status"]}
+                for row in jobs
+            ],
+            decisions=[
+                json.loads(row["decision"])
+                for row in decisions
+            ],
+            receipts=[
+                json.loads(row["body"]) for row in receipts
+            ],
+            endpoints=endpoints,
+            last_error=last_error,
+            live=self.live.status() if self.live else None,
+            model=model,
+            **FLAGS,
+        )
 
 
 def make_handler(control, *, internal=False):
@@ -719,6 +974,8 @@ def make_handler(control, *, internal=False):
                     return control.disarm()
                 if self.path == "/v1/operator/jobs":
                     return control.functional_job(body)
+                if self.path == "/v1/operator/review-account":
+                    return control.review_account(body)
                 if self.path == "/v1/operator/approve-account":
                     return control.approve_account(body)
             raise PermissionError("route not authorized")
@@ -731,7 +988,20 @@ def make_handler(control, *, internal=False):
                 self.reply(403, {"error": "FORBIDDEN", "detail": str(error)})
             except (ValueError, KeyError, TypeError) as error:
                 self.reply(400, {"error": "INVALID_REQUEST", "detail": str(error)[:256]})
-            except Exception:
+            except Exception as error:
+                frames = []
+                trace = error.__traceback__
+                while trace is not None:
+                    frames.append({
+                        "function": trace.tb_frame.f_code.co_name,
+                        "line": trace.tb_lineno,
+                    })
+                    trace = trace.tb_next
+                print(json.dumps({
+                    "status": "LAB_SERVICE_INTERNAL_ERROR",
+                    "exception_type": type(error).__name__,
+                    "frames": frames[-6:],
+                }), flush=True)
                 control.last_error = "request_failed_check_local_service_log"
                 self.reply(500, {"error": "INTERNAL_ERROR"})
 

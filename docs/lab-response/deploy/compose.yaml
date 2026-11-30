@@ -9,6 +9,7 @@ services:
       LAB_CONFIG: /private/service.json
       CONTEXT_BASELINE_PATH: /private/context-baseline.json
       PYTHONPATH: /app:/app/docs/lab-response
+      SQLITE_TMPDIR: /sqlite-tmp
     ports:
       - "${LAB_BIND_IP}:8443:8443"
     volumes:
@@ -40,6 +41,10 @@ services:
       - type: bind
         source: ${LAB_ROOT}/state
         target: /state
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${LAB_ROOT}/sqlite-tmp
+        target: /sqlite-tmp
         bind: {create_host_path: false}
       - type: bind
         source: ${LAB_ROOT}/sources.yaml

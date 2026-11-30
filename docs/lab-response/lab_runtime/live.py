@@ -88,8 +88,19 @@ class LiveAdapter:
                 CREATE TABLE IF NOT EXISTS finalized(
                     incident_id TEXT PRIMARY KEY,result_json TEXT NOT NULL,
                     updated_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS delivery_outbox(
+                    incident_id TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS raw_events_close ON raw_events(status,close_at);
                 CREATE INDEX IF NOT EXISTS raw_events_time ON raw_events(event_at);
+                CREATE INDEX IF NOT EXISTS raw_events_finalize_cursor
+                    ON raw_events(status,received_at,occurrence);
+                CREATE INDEX IF NOT EXISTS raw_events_incident
+                    ON raw_events(incident_id,status,received_at,occurrence);
+                CREATE INDEX IF NOT EXISTS raw_events_received
+                    ON raw_events(received_at,status);
+                CREATE INDEX IF NOT EXISTS raw_events_status_time
+                    ON raw_events(status,event_at);
                 CREATE TABLE IF NOT EXISTS transport_gaps(
                     id INTEGER PRIMARY KEY,start REAL NOT NULL,end REAL,reason TEXT NOT NULL);
             """)
@@ -97,11 +108,45 @@ class LiveAdapter:
             if "provisional_json" not in columns:
                 db.execute("ALTER TABLE raw_events ADD COLUMN provisional_json TEXT")
             db.execute("INSERT OR IGNORE INTO metadata VALUES ('activated_at',?)", (str(clock()),))
+            migrated = db.execute(
+                "SELECT value FROM metadata WHERE key='outbox_initialized'"
+            ).fetchone()
+            if migrated is None:
+                for row in db.execute(
+                    "SELECT incident_id,result_json FROM finalized"
+                ):
+                    revision = hashlib.sha256(row["result_json"].encode()).hexdigest()
+                    db.execute(
+                        "INSERT OR IGNORE INTO delivery_outbox VALUES (?,?)",
+                        (row["incident_id"], revision),
+                    )
+                db.execute(
+                    "INSERT INTO metadata VALUES ('outbox_initialized','1')"
+                )
             self.activated_at = float(
                 db.execute(
                     "SELECT value FROM metadata WHERE key='activated_at'",
                 ).fetchone()[0]
             )
+
+    @contextmanager
+    def timed_lock(self, operation):
+        started = time.monotonic()
+        with self.lock:
+            acquired = time.monotonic()
+            try:
+                yield
+            finally:
+                finished = time.monotonic()
+                wait = acquired - started
+                hold = finished - acquired
+                if wait >= 1 or hold >= 1:
+                    print(json.dumps({
+                        "status": "LIVE_LOCK_TIMING",
+                        "operation": operation,
+                        "wait_seconds": round(wait, 3),
+                        "hold_seconds": round(hold, 3)
+                    }), flush=True)
 
     @contextmanager
     def connection(self):
@@ -149,7 +194,7 @@ class LiveAdapter:
             validated.append((occurrence, alert_id, digest, native.decode(), raw))
         now = self.clock()
         counts = {"accepted": 0, "duplicates": 0, "quarantined": 0, "ignored": 0}
-        with self.lock:
+        with self.timed_lock("ingest"):
             # Validate all collisions first, then commit raw evidence before deriving anything.
             with self.connection() as db:
                 for occurrence, _, digest, _, _ in validated:
@@ -197,7 +242,10 @@ class LiveAdapter:
                         counts["quarantined"] += 1
                     else:
                         counts["accepted"] += 1
-            self._recover_pending()
+            self._recover_pending(
+                limit=8,
+                deadline=time.monotonic() + 2,
+            )
         return counts
 
     def transport(self, body):
@@ -232,7 +280,7 @@ class LiveAdapter:
         ) or not (0 <= started <= observed and -5 <= now - observed <= 90):
             raise ValueError("invalid transport native clock")
         body = dict(body, stream_id=stream_id)
-        with self.lock, self.connection() as db:
+        with self.timed_lock("transport"), self.connection() as db:
             row = db.execute("SELECT value FROM metadata WHERE key='transport'").fetchone()
             prior = json.loads(row[0]) if row else None
             if prior:
@@ -270,6 +318,13 @@ class LiveAdapter:
                 "INSERT OR REPLACE INTO metadata VALUES ('transport',?)",
                 (canonical(body).decode(),),
             )
+            # Do not overwrite a genuine EOF observation with a later backlog
+            # heartbeat. Store only a fresh, healthy, acknowledged EOF.
+            if body["healthy"] and body["eof"] and -5 <= self.clock() - observed <= 15:
+                db.execute(
+                    "INSERT OR REPLACE INTO metadata VALUES ('transport_last_eof',?)",
+                    (canonical(body).decode(),),
+                )
         return {"accepted": True}
 
     @staticmethod
@@ -297,6 +352,44 @@ class LiveAdapter:
                 "SELECT 1 FROM transport_gaps WHERE start<? AND (end IS NULL OR end>?) LIMIT 1",
                 (close_at, bucket),
             ).fetchone()
+            # A recent EOF after close is a closure proof, not a dispatch
+            # proof. Current transport must still be fresh and healthy, on
+            # the same stream, with no intervening gap or new bucket input.
+            if (
+                prior is None and not gap and mark and mark["healthy"]
+                and not mark["eof"] and mark["stream_id"] == stream_id
+                and -5 <= now - mark["observed_at"] <= 15
+            ):
+                eof_row = db.execute(
+                    "SELECT value FROM metadata WHERE key='transport_last_eof'"
+                ).fetchone()
+                eof_mark = json.loads(eof_row[0]) if eof_row else None
+                if (
+                    eof_mark and eof_mark["healthy"] and eof_mark["eof"]
+                    and eof_mark["stream_id"] == stream_id
+                    and eof_mark["started_at"] == mark["started_at"]
+                    and eof_mark["started_at"] <= bucket
+                    and close_at <= eof_mark["observed_at"] <= mark["observed_at"]
+                    and -5 <= now - eof_mark["observed_at"] <= 15
+                    and eof_mark["offset"] <= mark["offset"]
+                ):
+                    intervening_gap = db.execute(
+                        "SELECT 1 FROM transport_gaps WHERE start<=? "
+                        "AND (end IS NULL OR end>?) LIMIT 1",
+                        (mark["observed_at"], bucket),
+                    ).fetchone()
+                    # Offsets identify acknowledged archive bytes, not event
+                    # times. A bucket record at/after EOF was not covered by it.
+                    # Never use a cached proof to hide late or foreign input.
+                    later_input = db.execute(
+                        "SELECT 1 FROM raw_events WHERE status!='IGNORED' "
+                        "AND (event_at IS NULL OR (event_at>=? AND event_at<?)) "
+                        "AND (substr(occurrence,1,37)!=? OR "
+                        "CAST(substr(occurrence,38) AS INTEGER)>=?) LIMIT 1",
+                        (bucket, bucket + 300, stream_id + ":", eof_mark["offset"]),
+                    ).fetchone()
+                    if not intervening_gap and not later_input:
+                        mark = eof_mark
         reasons = ["live:transport_gap"] if gap else []
         if prior and "transport_proof" in prior:
             # Later transport health cannot rewrite the proof of an already closed bucket.
@@ -314,12 +407,19 @@ class LiveAdapter:
             reasons.append("live:transport_watermark_unproven")
         return mark, reasons
 
-    def _recover_pending(self):
+    def _recover_pending(self, *, limit=None, deadline=None):
         with self.connection() as db:
+            query = (
+                "SELECT * FROM raw_events WHERE status='PENDING' "
+                "ORDER BY received_at,occurrence"
+            )
             pending = db.execute(
-                "SELECT * FROM raw_events WHERE status='PENDING' ORDER BY received_at,occurrence"
+                query + " LIMIT ?" if limit is not None else query,
+                (limit,) if limit is not None else (),
             ).fetchall()
-        for row in pending:
+        for index, row in enumerate(pending):
+            if index and deadline is not None and time.monotonic() >= deadline:
+                break
             raw = json.loads(row["raw_json"])
             envelope = dict(raw, id=row["alert_id"])
             envelope.setdefault("rule", {"id": "archive-raw", "level": 0})
@@ -350,30 +450,154 @@ class LiveAdapter:
                         (str(exc)[:1000], row["occurrence"]),
                     )
 
-    def finalize(self):
-        """Call periodically even without new alerts; return persisted complete/review outcomes."""
-        now = self.clock()
-        with self.lock:
-            self._recover_pending()
+    @staticmethod
+    def _publish_finalized(db, incident_id, record, now):
+        payload = canonical(record).decode()
+        previous = db.execute(
+            "SELECT result_json FROM finalized WHERE incident_id=?",
+            (incident_id,),
+        ).fetchone()
+        if previous is not None and previous[0] == payload:
+            return
+        revision = hashlib.sha256(payload.encode()).hexdigest()
+        db.execute(
+            "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
+            (incident_id, payload, now),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO delivery_outbox VALUES (?,?)",
+            (incident_id, revision),
+        )
+
+    def acknowledge_finalized(self, record):
+        key = record["incident"]["incident_id"]
+        revision = hashlib.sha256(canonical(record)).hexdigest()
+        with self.connection() as db:
+            return db.execute(
+                "DELETE FROM delivery_outbox WHERE incident_id=? AND revision=?",
+                (key, revision),
+            ).rowcount == 1
+
+    def finalize(self, *, max_windows=None, max_returns=None, incident_id=None):
+        """Reconcile native windows; SHADOW may paginate without dropping evidence.
+
+        Both cursors live in SQLite metadata and survive restarts. They rotate;
+        absence of a row after the cursor causes a wrap to the beginning.
+        A targeted recheck never advances pagination cursors.
+        """
+        if max_windows is not None and (
+            type(max_windows) is not int or not 1 <= max_windows <= 256
+        ):
+            raise ValueError("max_windows must be 1..256")
+        if max_returns is not None and (
+            type(max_returns) is not int or not 1 <= max_returns <= 256
+        ):
+            raise ValueError("max_returns must be 1..256")
+        if (max_windows is None) != (max_returns is None):
+            raise ValueError("both pagination limits must be provided together")
+        if incident_id is not None and (max_windows is not None or max_returns is not None):
+            raise ValueError("targeted reconciliation cannot paginate")
+        target_id = incident_id
+        started = time.monotonic()
+        with self.timed_lock("finalize"):
+            now = self.clock()
+            if target_id is None:
+                self._recover_pending(
+                    limit=64 if max_windows is not None else None,
+                    deadline=started + 2 if max_windows is not None else None,
+                )
+            # A durable raw receipt without derived features is not complete evidence.
             with self.connection() as db:
-                # Reconcile retained windows, including late/quarantined input. The core's
-                # raw-retention limit is not evidence that an archived close was invalid.
-                # A never-closed old window is inspected once to persist a review outcome.
+                if db.execute("SELECT 1 FROM raw_events WHERE status='PENDING' LIMIT 1").fetchone():
+                    return []
+            with self.connection() as db:
                 oldest_close = (
                     now
                     - self.features.retention_seconds
                     + 300
                     + self.features.late_arrival_grace_seconds
                 )
-                anchors = db.execute(
-                    "SELECT r.* FROM raw_events r LEFT JOIN finalized f "
-                    "ON f.incident_id=r.incident_id WHERE r.status='INGESTED' "
-                    "AND r.close_at<=? AND (r.close_at>=? OR f.incident_id IS NULL) "
-                    "ORDER BY r.received_at,r.occurrence",
-                    (now, oldest_close),
-                ).fetchall()
+                where = (
+                    "FROM raw_events r LEFT JOIN finalized f ON f.incident_id=r.incident_id "
+                    "WHERE r.status='INGESTED' AND r.close_at<=? "
+                    "AND (r.close_at>=? OR f.incident_id IS NULL) "
+                )
+                if target_id is not None:
+                    anchors = db.execute(
+                        "SELECT r.* " + where + "AND r.incident_id=? "
+                        "ORDER BY r.received_at,r.occurrence LIMIT 1",
+                        (now, oldest_close, target_id),
+                    ).fetchall()
+                elif max_windows is None:
+                    anchors = db.execute(
+                        "SELECT r.* " + where + "ORDER BY r.received_at,r.occurrence",
+                        (now, oldest_close),
+                    ).fetchall()
+                else:
+                    # Keep independent progress for first closure and
+                    # reconciliation. Alternate when both lanes have work.
+                    lane_row = db.execute(
+                        "SELECT value FROM metadata WHERE key='finalize_lane'"
+                    ).fetchone()
+                    preferred = (
+                        "recheck" if lane_row and lane_row[0] == "new"
+                        else "new"
+                    )
+
+                    def select_lane(lane):
+                        key = (
+                            "finalize_new_cursor" if lane == "new"
+                            else "finalize_cursor"
+                        )
+                        prior = db.execute(
+                            "SELECT value FROM metadata WHERE key=?", (key,)
+                        ).fetchone()
+                        cursor = json.loads(prior[0]) if prior else None
+                        if cursor is not None and (
+                            not isinstance(cursor, list) or len(cursor) != 2
+                        ):
+                            raise ValueError("invalid finalize cursor")
+
+                        condition = (
+                            "AND f.incident_id IS NULL " if lane == "new"
+                            else "AND f.incident_id IS NOT NULL "
+                        )
+
+                        def page(after):
+                            suffix = ""
+                            args = [now, oldest_close]
+                            if after is not None:
+                                suffix = (
+                                    "AND (r.received_at>? OR "
+                                    "(r.received_at=? AND r.occurrence>?)) "
+                                )
+                                args.extend((after[0], after[0], after[1]))
+                            args.append(max_windows)
+                            return db.execute(
+                                "SELECT r.* " + where + condition + suffix
+                                + "ORDER BY r.received_at,r.occurrence LIMIT ?",
+                                args,
+                            ).fetchall()
+
+                        rows = page(cursor)
+                        if not rows and cursor is not None:
+                            rows = page(None)
+                        return key, rows
+
+                    lane = preferred
+                    cursor_key, anchors = select_lane(lane)
+                    if not anchors:
+                        lane = "recheck" if lane == "new" else "new"
+                        cursor_key, anchors = select_lane(lane)
             done = set()
+            attempted = []
             for anchor in anchors:
+                # Bounded SHADOW ticks yield instead of monopolizing an n8n
+                # request. Remember the *last attempted* row, never a skipped
+                # row after this time budget.
+                if max_windows is not None and time.monotonic() - started >= 2:
+                    break
+                attempted.append(anchor)
                 incident_id = anchor["incident_id"]
                 if incident_id in done:
                     continue
@@ -401,7 +625,10 @@ class LiveAdapter:
                 try:
                     result = self.features.finalize_window(anchor["alert_id"], window_minutes=5)
                     record = result.feature.model_dump(mode="json")
-                    incident_id = record["incident"]["incident_id"]
+                    computed_id = record["incident"]["incident_id"]
+                    if target_id is not None and computed_id != target_id:
+                        raise FeatureStateConflictError("targeted window identity changed")
+                    incident_id = computed_id
                     self._decorate_record(record, anchor, result.snapshot_revision, now)
                     record["transport_proof"] = proof
                     if transport_reasons:
@@ -423,10 +650,7 @@ class LiveAdapter:
                                 self._review(record, previous["incident"]["review_reasons"])
                             if transport_reasons:
                                 self._review(record, transport_reasons)
-                        db.execute(
-                            "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
-                            (incident_id, canonical(record).decode(), now),
-                        )
+                        self._publish_finalized(db, incident_id, record, now)
                 except (FeatureStateConflictError, ValueError, RuntimeError) as exc:
                     # Preserve an existing outcome, but revoke its eligibility on changed/late raw.
                     with self.connection() as db:
@@ -462,21 +686,83 @@ class LiveAdapter:
                                 )
                             )
                             record.setdefault("closure_error", str(exc)[:1000])
-                            db.execute(
-                                "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
-                                (incident_id, canonical(record).decode(), now),
-                            )
+                            self._publish_finalized(db, incident_id, record, now)
                         db.execute(
                             "UPDATE raw_events SET error=? WHERE incident_id=?",
                             (str(exc)[:1000], incident_id),
                         )
             with self.connection() as db:
-                return [
-                    json.loads(r[0])
-                    for r in db.execute(
-                        "SELECT result_json FROM finalized ORDER BY incident_id",
+                if target_id is not None:
+                    row = db.execute(
+                        "SELECT result_json FROM finalized WHERE incident_id=?", (target_id,)
+                    ).fetchone()
+                    return [json.loads(row[0])] if attempted and row else []
+                if max_windows is None:
+                    return [
+                        json.loads(r[0])
+                        for r in db.execute(
+                            "SELECT result_json FROM finalized ORDER BY incident_id",
+                        )
+                    ]
+                if attempted:
+                    last = attempted[-1]
+                    db.execute(
+                        "INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)",
+                        (cursor_key, json.dumps([
+                            last["received_at"], last["occurrence"]
+                        ])),
                     )
-                ]
+                    db.execute(
+                        "INSERT OR REPLACE INTO metadata(key,value) VALUES ('finalize_lane',?)",
+                        (lane,),
+                    )
+                # Deliver durable unacknowledged revisions only.
+                results = {}
+                page = db.execute(
+                    "SELECT f.incident_id,f.result_json "
+                    "FROM delivery_outbox o JOIN finalized f "
+                    "ON f.incident_id=o.incident_id "
+                    "ORDER BY o.rowid LIMIT ?",
+                    (max_returns,),
+                ).fetchall()
+                for row in page:
+                    results[row["incident_id"]] = json.loads(row["result_json"])
+                return list(results.values())
+
+    def dispatch_snapshot(self, incident_id, armed_at):
+        """Recheck one candidate; caller holds live.lock until the control decision commits.
+
+        A late input since ARM conservatively stops the authorization epoch, even
+        if the background reconciliation cursor has not yet reached that window.
+        """
+        with self.lock:
+            with self.connection() as db:
+                if db.execute(
+                    "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
+                    "AND (event_at IS NULL OR received_at > "
+                    "CAST(event_at/300 AS INTEGER)*300+300+?) LIMIT 1",
+                    (armed_at, self.features.late_arrival_grace_seconds),
+                ).fetchone():
+                    return None, "live:late_input_since_arm"
+                if db.execute("SELECT 1 FROM raw_events WHERE status='PENDING' LIMIT 1").fetchone():
+                    return None, "live:dispatch_pending_raw"
+            t = self._transport_status()
+            mark = t["latest"] or {}
+            if not (
+                self.baseline_verified
+                and t["fresh"]
+                and mark.get("healthy")
+                and mark.get("eof")
+            ):
+                return None, "live:dispatch_proof_unavailable"
+            rows = self.finalize(incident_id=incident_id)
+            if len(rows) != 1 or rows[0]["incident"]["incident_id"] != incident_id:
+                return None, "live:dispatch_window_unavailable"
+            t = self._transport_status()
+            mark = t["latest"] or {}
+            if not (t["fresh"] and mark.get("healthy") and mark.get("eof")):
+                return None, "live:dispatch_proof_unavailable"
+            return rows[0], None
 
     @staticmethod
     def _review(record, reasons):
@@ -608,8 +894,12 @@ class LiveAdapter:
             row = db.execute("SELECT value FROM metadata WHERE key='transport'").fetchone()
             mark = json.loads(row[0]) if row else None
             gaps = db.execute("SELECT count(*) FROM transport_gaps").fetchone()[0]
+            eof_row = db.execute(
+                "SELECT value FROM metadata WHERE key='transport_last_eof'"
+            ).fetchone()
         return {
             "latest": mark,
+            "last_eof": json.loads(eof_row[0]) if eof_row else None,
             "fresh": bool(mark and -5 <= self.clock() - mark["observed_at"] <= 15),
             "known_gaps": gaps,
         }

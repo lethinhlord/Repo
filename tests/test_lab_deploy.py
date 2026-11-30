@@ -44,6 +44,8 @@ def test_bundle_separates_credentials_and_never_arms_by_install(tmp_path):
     module = bootstrap()
     bundle = tmp_path / "private"
     result = module.create_bundle(example(), bundle, ROOT, certificates=False)
+    sqlite_tmp = bundle / "sqlite-tmp"
+    assert sqlite_tmp.is_dir() and not list(sqlite_tmp.iterdir())
     config = json.loads((bundle / "service.json").read_text())
     assert config["mode"] == "SHADOW"
     assert config["model_sha256"] == module.MODEL_SHA
@@ -58,6 +60,7 @@ def test_bundle_separates_credentials_and_never_arms_by_install(tmp_path):
     forwarder = json.loads((bundle / "forwarder/forwarder.json").read_text())
     assert forwarder["token"] == credentials["ingest"]
     assert result["status"] == "PREPARED_SHADOW"
+    assert (bundle / "sqlite-tmp").is_dir()
     with pytest.raises(FileExistsError):
         module.create_bundle(example(), bundle, ROOT, certificates=False)
 

@@ -50,6 +50,11 @@ def main():
     approve = commands.add_parser("approve-account")
     approve.add_argument("--incident", required=True)
     approve.add_argument("--sid", required=True)
+    approve.add_argument("--evidence-sha256", required=True, help="Digest shown by review-account")
+    approve.add_argument("--accept-single-source-risk", action="store_true",
+                         help="Accept the displayed risk shortfall for native Windows Security")
+    review = commands.add_parser("review-account")
+    review.add_argument("--incident", required=True)
     export = commands.add_parser("export")
     export.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -70,10 +75,13 @@ def main():
                 purpose="FUNCTIONAL_TEST",
             ),
         )
+    elif args.command == "review-account":
+        route, body = "/v1/operator/review-account", {"incident_id": args.incident}
     elif args.command == "approve-account":
         route, body = (
             "/v1/operator/approve-account",
-            dict(incident_id=args.incident, target=args.sid),
+            dict(incident_id=args.incident, target=args.sid, evidence_sha256=args.evidence_sha256,
+                 accept_single_source_risk=args.accept_single_source_risk),
         )
     try:
         result = request(args.private.resolve(strict=True), route, body)

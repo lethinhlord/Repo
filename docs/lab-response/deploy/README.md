@@ -13,9 +13,28 @@ Thực hiện các phần theo thứ tự; không ghép lệnh từ runbook coll
 | `check-n8n.py` | Kiểm tra first-owner, giữ database/key qua recreate và workflow gọi shared network bằng credential thật trong môi trường riêng |
 | `capture-baseline.py` | Thu các native Archives record hoàn chỉnh mới sau EOF |
 | `install-forwarder.sh` | Cài reader Archives trên Wazuh manager dưới tài khoản riêng |
-| `labctl.py` | Operator CLI dùng CA/TLS; ready/state/test/arm/disarm/approve-account/export |
+| `labctl.py` | Operator CLI qua TLS: kiểm tra trạng thái, arm/disarm, thử chức năng, review-account, approve-account và export |
 
-Code/model/workflow lấy từ tag GitHub `lab-response-v1.0.1` sau khi được công bố.
+Tag `lab-response-v1.0.2` gồm các sửa đổi của Kiên đến `3f61541` và quy trình
+duyệt Account theo SID và SHA-256 của bằng chứng. Chỉ triển khai khi tag có trên
+GitHub và SHA của checkout trùng SHA đầy đủ do người phát hành công bố.
 Bundle Windows/forwarder là cấu hình riêng sinh tại lab và chuyển qua kênh xác thực;
 không cần tải code offline từ máy người phát triển. Không đưa private bundle,
 CA signing key hoặc raw evidence lên GitHub. Không thay stack API/n8n đang chạy.
+
+### Cài mới và nâng cấp
+
+Với bundle mới, làm phần 4–7 của tài liệu bàn giao. Phần 7 kiểm tra
+`$LAB_ROOT/sqlite-tmp` có mode `0700` và đúng UID/GID của service trước khi
+Compose bind-mount vào `/sqlite-tmp` cho `SQLITE_TMPDIR`.
+
+Với bundle đang chạy, làm phần 3B. Disarm, kiểm tra rollback tại endpoint,
+giữ nguyên private root, state SQLite, chứng thư, policy, baseline, checkpoint
+và journal. Cập nhật đường dẫn nguồn dùng để build rồi tạo lại riêng container
+`lab-autoresponse`. Phần 3B chỉ rõ khi nào cần cập nhật forwarder hoặc executor.
+
+Đối với một quyết định Account `ASSISTED`, operator chạy `review-account`, đối
+chiếu SID native và đọc các lý do chặn trước khi gọi `approve-account` với
+`--evidence-sha256`. Chỉ thêm `--accept-single-source-risk` khi Windows Security
+là nguồn duy nhất, risk dưới ngưỡng và operator chấp nhận rủi ro đó. Xem phần
+11 để kiểm tra operation, tác động thật và rollback.

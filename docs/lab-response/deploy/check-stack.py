@@ -107,6 +107,10 @@ subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1
                 "--publish",
                 "127.0.0.1::8443",
                 "--read-only",
+                "--tmpfs",
+                "/sqlite-tmp:rw,nosuid,noexec,mode=0700,uid=65532,gid=65532",
+                "--env",
+                "SQLITE_TMPDIR=/sqlite-tmp",
                 "--cap-drop",
                 "ALL",
                 "--security-opt",
@@ -338,6 +342,30 @@ subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1
                 raise ValueError("Synthetic partial evidence must infer and remain assisted")
             report["checks"].append("actual_n8n_2_44_6_import_and_authenticated_workflow_execution")
             report["checks"].append("signed_synthetic_raw_pipeline_real_prediction_stays_assisted")
+            account = next(item for item in decisions if item["family"] == "account")
+            request_body = {"incident_id": account["incident_id"]}
+            review = call("/v1/operator/review-account", body=request_body)
+            if "incomplete_evidence" not in review["approval_blockers"]:
+                raise ValueError("Partial evidence must be blocked at Account review")
+            approval = dict(
+                **request_body, target=enrollment["allowed_account_sids"][0],
+                evidence_sha256=review["evidence_sha256"], accept_single_source_risk=True,
+            )
+            for route, role, body, expected in (
+                ("review-account", "workflow", request_body, 403),
+                ("approve-account", "executor", approval, 403),
+                ("approve-account", "operator", approval, 400),
+            ):
+                try:
+                    call(f"/v1/operator/{route}", role, body)
+                except urllib.error.HTTPError as exc:
+                    if exc.code != expected:
+                        raise
+                else:
+                    raise ValueError(f"Unexpected acceptance of {route} by {role}")
+            if call("/v1/operator/state")["jobs"] != state["jobs"]:
+                raise ValueError("Rejected approvals must leave the job ledger unchanged")
+            report["checks"].append("account_operator_TLS_routes_enforce_role_and_native_evidence")
             report["status"] = "PASS_COMPONENTS_ONLY"
         except BaseException:
             diagnostic = subprocess.run(

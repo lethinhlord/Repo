@@ -254,7 +254,15 @@ function Invoke-LabMutation($Config,$Journal) {
                 if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) { throw 'Owned management rule already exists' }
                 New-NetFirewallRule -Name $name -DisplayName $name -Group 'DATN Lab Response' -Direction Outbound -Action Allow -RemoteAddress $channel.address -Protocol $channel.protocol -RemotePort $channel.port -Profile Any -Enabled True -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
             }
-            foreach ($name in $Journal.original.allowed_rules) { Disable-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction Stop | Out-Null }
+            $allowed = [string[]]@($Journal.original.allowed_rules)
+            for ($offset=0; $offset -lt $allowed.Count; $offset+=64) {
+                if ((Get-LabUnixTime) -ge [long]$job.expires_at) {
+                    throw 'Lease expired during quarantine batching; initiating rollback'
+                }
+                $end = [Math]::Min($offset+63, $allowed.Count-1)
+                $chunk = [string[]]@($allowed[$offset..$end])
+                Disable-NetFirewallRule -Name $chunk -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+            }
             Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block -DefaultOutboundAction Block -PolicyStore PersistentStore -ErrorAction Stop
         }
     }
@@ -301,7 +309,18 @@ function Invoke-LabUndo($Config,$Journal) {
         foreach ($profile in $Journal.original.profiles) {
             Set-NetFirewallProfile -Profile $profile.name -Enabled $profile.enabled -DefaultInboundAction $profile.inbound -DefaultOutboundAction $profile.outbound -PolicyStore PersistentStore -ErrorAction Stop
         }
-        foreach ($name in $Journal.original.allowed_rules) { Enable-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction Stop | Out-Null }
+        $allowed = [string[]]@($Journal.original.allowed_rules)
+        for ($offset=0; $offset -lt $allowed.Count; $offset+=64) {
+            $end = [Math]::Min($offset+63, $allowed.Count-1)
+            $chunk = [string[]]@($allowed[$offset..$end])
+            try {
+                Enable-NetFirewallRule -Name $chunk -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+            } catch {
+                foreach ($name in $chunk) {
+                    Enable-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction Stop | Out-Null
+                }
+            }
+        }
     }
     foreach ($name in @(Get-LabRuleNames $Journal)) {
         $rule = Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction SilentlyContinue
@@ -316,7 +335,37 @@ function Invoke-LabUndo($Config,$Journal) {
             $current=Get-NetFirewallProfile -Name $profile.name -PolicyStore PersistentStore -ErrorAction Stop
             if ([string]$current.Enabled -cne $profile.enabled -or [string]$current.DefaultInboundAction -cne $profile.inbound -or [string]$current.DefaultOutboundAction -cne $profile.outbound) { throw 'Firewall profile rollback readback failed' }
         }
-        foreach ($name in $Journal.original.allowed_rules) { if ((Get-NetFirewallRule -Name $name -PolicyStore PersistentStore -ErrorAction Stop).Enabled -ne 'True') { throw 'Original allow rule not restored' } }
+        $allowed = [string[]]@($Journal.original.allowed_rules)
+            for ($offset=0; $offset -lt $allowed.Count; $offset+=64) {
+                $end = [Math]::Min($offset+63, $allowed.Count-1)
+                $chunk = [string[]]@($allowed[$offset..$end])
+                $rules = @(Get-NetFirewallRule -Name $chunk -PolicyStore PersistentStore -ErrorAction Stop)
+
+                if ($rules.Count -ne $chunk.Count) {
+                    throw 'Original allow rule readback count mismatch'
+                }
+
+                $expected = [System.Collections.Generic.HashSet[string]]::new(
+                    [System.StringComparer]::Ordinal
+                )
+
+                foreach ($name in $chunk) {
+                    if (-not $expected.Add([string]$name)) {
+                        throw 'Duplicate original firewall rule name'
+                    }
+                }
+
+                foreach ($rule in $rules) {
+                    if (-not $expected.Remove([string]$rule.Name) -or
+                        [string]$rule.Enabled -cne 'True') {
+                        throw 'Original allow rule not restored'
+                    }
+                }
+
+                if ($expected.Count -ne 0) {
+                    throw 'Original allow rule missing after rollback'
+                }
+            }
     }
 }
 
@@ -366,6 +415,9 @@ function Invoke-LabJob([string]$Root,$Config,$Job) {
         $journal.phase='MUTATING';Write-LabJson $path $journal
         Invoke-LabMutation $Config $journal
         Assert-LabAppliedState $Config $journal
+        if ((Get-LabUnixTime) -ge [long]$Job.expires_at) {
+            throw 'Lease expired during mutation; refusing APPLIED and initiating rollback'
+        }
         $journal.phase='APPLIED';$journal.detail='OS state readback succeeded; independent functional probe required';$journal.updated_at=Get-LabUnixTime
         Write-LabJson $path $journal
     } catch { return Invoke-LabRollback $Root $Config $journal }
