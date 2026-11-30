@@ -502,6 +502,21 @@ def test_account_losing_live_adapter_blocks_approval_and_delivery(account):
     assert enroll(account)["jobs"] == []
 
 
+def test_account_busy_live_lock_defers_approval_and_delivery(account):
+    import threading
+
+    body = approval_request(account_review(account))
+    # A non-reentrant lock allows the test to model another owner's live transaction.
+    account.live.lock = threading.Lock()
+    with account.live.lock, pytest.raises(ValueError, match="busy_retry"):
+        account.approve_account(body)
+    assert not account.state()["jobs"]
+    job = account.approve_account(body)
+    with account.live.lock:
+        assert enroll(account)["jobs"] == []
+    assert enroll(account)["jobs"][0]["operation_id"] == job["operation_id"]
+
+
 def test_account_legacy_approval_without_bound_evidence_cannot_deliver(account):
     # This constructs the persisted job format from the previous release.
     account.tick("legacy-workflow")
@@ -638,6 +653,9 @@ class DispatchLiveStub:
         self.calls.append(kwargs)
         return [self.record]
 
+    def acknowledge_finalized(self, record):
+        return True
+
     def dispatch_snapshot(self, incident_id, armed_at):
         return (None, self.reason) if self.reason else (self.record, None)
 
@@ -742,3 +760,271 @@ def test_v5_poll_never_delivers_expired_incident(tmp_path, monkeypatch):
     current[0] += 11
     assert enroll(c)["jobs"] == []
     assert c.state()["jobs"][0]["status"] == "QUEUED"
+
+
+def test_v6_overlapping_tick_returns_busy_without_reprocessing(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+
+    c.accept_incident(incident())
+
+    assert c.tick_gate.acquire(blocking=False)
+
+    try:
+        result = c.tick("overlapping")
+
+        assert result["status"] == "BUSY"
+        assert result["jobs_created"] == 0
+        assert result["processed"] == 0
+        assert c.state()["decisions"] == []
+        assert c.state()["jobs"] == []
+    finally:
+        c.tick_gate.release()
+
+    result = c.tick("retry")
+
+    assert result["processed"] == 1
+    assert result["jobs_created"] == 0
+
+    assert len(c.state()["decisions"]) == 1
+    assert c.state()["mode"] == "SHADOW"
+
+
+def test_v6_busy_live_lock_defers_auto_poll(tmp_path):
+    import threading
+
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+
+    assert c.tick("create")["jobs_created"] == 1
+
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_live():
+        with c.live.lock:
+            locked.set()
+            release.wait(timeout=10)
+
+    worker = threading.Thread(target=hold_live)
+    worker.start()
+
+    try:
+        assert locked.wait(timeout=5)
+
+        started = time.monotonic()
+        result = enroll(c)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1
+        assert result["jobs"] == []
+        assert c.state()["jobs"][0]["status"] == "QUEUED"
+        assert c.state()["endpoints"]["win11"]["ready"]
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert len(enroll(c)["jobs"]) == 1
+
+
+def test_v6_busy_live_lock_allows_disarm_before_retry(tmp_path):
+    import threading
+
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+
+    assert c.tick("create")["jobs_created"] == 1
+
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_live():
+        with c.live.lock:
+            locked.set()
+            release.wait(timeout=10)
+
+    worker = threading.Thread(target=hold_live)
+    worker.start()
+
+    try:
+        assert locked.wait(timeout=5)
+        assert enroll(c)["jobs"] == []
+
+        assert c.disarm()["mode"] == "SHADOW"
+
+        assert c.state()["jobs"][0]["status"] == (
+            "CANCELLED_UNDELIVERED"
+        )
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert enroll(c)["jobs"] == []
+
+
+def test_v6_state_decoding_does_not_hold_control_lock(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    c = engine(tmp_path)
+    enroll(c)
+    c.accept_incident(incident())
+    c.tick("snapshot")
+
+    original = json.loads
+    decoding = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    results = []
+    errors = []
+
+    def slow_decode(*args, **kwargs):
+        if threading.current_thread().name == "state-export":
+            decoding.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("test release timeout")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", slow_decode)
+
+    def export():
+        try:
+            results.append(c.state())
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            completed.set()
+
+    worker = threading.Thread(
+        target=export,
+        name="state-export",
+    )
+    worker.start()
+
+    try:
+        assert decoding.wait(timeout=5)
+
+        acquired = c.lock.acquire(timeout=1)
+        assert acquired
+
+        try:
+            assert c.mode() == "SHADOW"
+        finally:
+            c.lock.release()
+
+        assert not completed.is_set()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert not errors
+    assert len(results) == 1
+    assert len(results[0]["decisions"]) == 1
+    assert results[0]["jobs"] == []
+    assert results[0]["mode"] == "SHADOW"
+
+
+def test_v6_controller_commit_before_ack_is_recoverable(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+
+    record = incident()
+    stub = DispatchLiveStub(record)
+    c.live = stub
+
+    acknowledgements = []
+
+    def failed_ack(value):
+        acknowledgements.append(value)
+        raise RuntimeError("injected failure before ACK")
+
+    stub.acknowledge_finalized = failed_ack
+
+    with pytest.raises(RuntimeError, match="before ACK"):
+        c.tick("failed-ack")
+
+    with c.lock:
+        assert c.db.execute(
+            "SELECT count(*) FROM incidents"
+        ).fetchone()[0] == 1
+
+    assert len(acknowledgements) == 1
+    assert c.state()["jobs"] == []
+
+    c.db.close()
+
+    restarted = type(c)(
+        c.config,
+        predictor=c.predictor,
+        live=stub,
+    )
+
+    def successful_ack(value):
+        acknowledgements.append(value)
+        return True
+
+    stub.acknowledge_finalized = successful_ack
+
+    result = restarted.tick("retry")
+
+    assert result["processed"] == 1
+    assert result["jobs_created"] == 0
+    assert len(acknowledgements) == 2
+
+    with restarted.lock:
+        assert restarted.db.execute(
+            "SELECT count(*) FROM incidents"
+        ).fetchone()[0] == 1
+
+    assert len(restarted.state()["decisions"]) == 1
+    assert restarted.state()["mode"] == "SHADOW"
+
+
+def test_v6_revoked_incident_is_acknowledged(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+
+    record = incident()
+    c.accept_incident(record)
+
+    changed = json.loads(json.dumps(record))
+    changed["incident"]["observation_quality"] = "PARTIAL"
+    changed["incident"]["review_reasons"] = [
+        "live:closure_invalidated"
+    ]
+
+    stub = DispatchLiveStub(changed)
+    c.live = stub
+
+    acknowledgements = []
+
+    def acknowledge(value):
+        acknowledgements.append(value)
+        return True
+
+    stub.acknowledge_finalized = acknowledge
+
+    result = c.tick("revocation")
+
+    assert result["jobs_created"] == 0
+    assert acknowledgements == [changed]
+    assert c.state()["mode"] == "SHADOW"
+    assert c.state()["decisions"][0]["disposition"] == (
+        "REVOKED_REQUIRES_REVIEW"
+    )

@@ -125,7 +125,7 @@ thể đi vòng rule UFW; bind IP private không tự thay kiểm soát đườn
 
 3. LẤY ĐÚNG SOURCE TỪ GITHUB
 
-Tag gồm nhánh Kiên đến commit d0ccec5 (forwarder, tick, SQLite, executor)
+Tag gồm nhánh Kiên đến commit 3f61541 (forwarder, tick, SQLite, executor)
 và thay đổi duyệt Account theo bằng chứng ở phần 11. Lấy SHA đầy đủ của release từ người phát hành và chỉ
 triển khai khi tag đã có trên GitHub. Tạo checkout riêng ở vị trí chưa tồn tại:
 
@@ -889,6 +889,10 @@ Nếu hash thay đổi, quyết định bị thu hồi, lease hết hạn hoặc
 kiểm tra state và transport trước khi tiến hành tiếp. Để nghiệm thu, ghép cùng
 incident_id, n8n_execution_id và operation_id với receipt APPLIED/ROLLED_BACK và
 ba probe SMB độc lập trước, trong và sau TTL.
+
+Nếu API trả live:busy_retry_reviewed_approval, chưa có job mới ở lần gọi này.
+Kiểm tra state, rồi gửi lại cùng incident, SID và SHA khi pipeline rảnh nếu
+bằng chứng vẫn còn mới. Poll của executor cũng chờ lượt sau nếu live đang bận.
 
 Nếu thấy “late input changed the window after its watermark”, kiểm tra cả lúc
 SOC ghi raw và lúc pipeline xử lý hết hàng đợi. Sau khi mất kết nối hoặc khởi

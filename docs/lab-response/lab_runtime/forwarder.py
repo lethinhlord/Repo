@@ -251,24 +251,35 @@ def main():
     if not 0.25 <= poll <= 30:
         raise ValueError("poll_seconds must be in [0.25,30]")
     print(json.dumps({"status": "FORWARDER_STARTED", "scope": "FRESH_ARCHIVES_ONLY"}), flush=True)
-    heartbeat_at = 0
+    heartbeat_at = None
     while True:
         progressed = False
         try:
+            # Service an overdue heartbeat before another batch.
+            if (
+                heartbeat_at is not None
+                and time.monotonic() - heartbeat_at >= 5
+            ):
+                instance.heartbeat()
+                heartbeat_at = time.monotonic()
+
             delivered = instance.prepare()
             if delivered:
                 result = instance.deliver()
                 progressed = True
                 print(json.dumps({"status": "BATCH_ACKNOWLEDGED", "result": result}), flush=True)
-            elapsed = time.time() - heartbeat_at
+            elapsed = (
+                float("inf") if heartbeat_at is None
+                else time.monotonic() - heartbeat_at
+            )
             if elapsed >= 5:
                 instance.heartbeat()
-                heartbeat_at = time.time()
+                heartbeat_at = time.monotonic()
             elif delivered and elapsed >= 1:
                 # Sample real EOF after an acknowledged batch rather than
                 # waiting for the periodic heartbeat to miss a catch-up.
                 if instance.heartbeat(eof_only=True) is not None:
-                    heartbeat_at = time.time()
+                    heartbeat_at = time.monotonic()
         except ValueError:
             # Source errors persist REVIEW locally and notify the service with a signed
             # unhealthy mark. If the network is down, missing fresh marks also fail closed.
