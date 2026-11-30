@@ -743,7 +743,7 @@ def test_forwarder_bounded_batch_preserves_all_records(tmp_path):
     assert all(m["healthy"] for m in marks)
     assert all(
         a["offset"] < b["offset"]
-        for a, b in zip(marks, marks[1:])
+        for a, b in zip(marks, marks[1:], strict=False)
     )
     assert not instance.spool.exists()
     assert json.loads(instance.state.read_text())["offset"] == (
@@ -846,11 +846,19 @@ def test_v5_targeted_recheck_keeps_cursors_and_detects_late_input(enrolled_live)
     record = adapter.finalize(max_windows=1, max_returns=64)[0]
     key = record["incident"]["incident_id"]
     with adapter.connection() as db:
-        cursors = dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall())
+        cursors = dict(
+            db.execute(
+                "SELECT key,value FROM metadata WHERE key LIKE '%cursor'"
+            ).fetchall()
+        )
     checked, reason = adapter.dispatch_snapshot(key, start + 660)
     assert reason is None and checked == record
     with adapter.connection() as db:
-        assert dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall()) == cursors
+        assert dict(
+            db.execute(
+                "SELECT key,value FROM metadata WHERE key LIKE '%cursor'"
+            ).fetchall()
+        ) == cursors
     current[0] = start + 665
     adapter.ingest({
         "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
@@ -880,7 +888,9 @@ def test_v5_pending_raw_blocks_bounded_closure(enrolled_live, monkeypatch):
 
 
 
-def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatch(enrolled_live, live):
+def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatch(
+    enrolled_live, live
+):
     adapter, current, start = enrolled_live
     current[0] = start + 661
     transport_mark(adapter, start, current[0])
@@ -897,10 +907,15 @@ def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatc
     )
     current[0] = start + 666
     transport_mark(restarted, start, current[0])
-    assert restarted.dispatch_snapshot(result["incident"]["incident_id"], start + 660) == (result, None)
+    assert restarted.dispatch_snapshot(
+        result["incident"]["incident_id"], start + 660
+    ) == (result, None)
 
 
-@pytest.mark.parametrize("failure", ["stale", "before_close", "gap", "foreign_stream", "late_bucket_input"])
+@pytest.mark.parametrize(
+    "failure",
+    ["stale", "before_close", "gap", "foreign_stream", "late_bucket_input"],
+)
 def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
     adapter, current, start = enrolled_live
     current[0] = start + (659 if failure == "before_close" else 661)
@@ -909,7 +924,10 @@ def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
         current[0] = start + 662
         adapter.ingest({
             "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
-            "records": [{"offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}],
+            "records": [{
+                "offset": 1000,
+                "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625"),
+            }],
         })
     if failure == "gap":
         current[0] = start + 662
@@ -927,7 +945,10 @@ def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
     current[0] = start + 691
     records = adapter.finalize()
     assert records and all(r["quality_status"] == "PARTIAL" for r in records)
-    assert all("live:transport_watermark_unproven" in r["incident"]["review_reasons"] for r in records)
+    assert all(
+        "live:transport_watermark_unproven" in r["incident"]["review_reasons"]
+        for r in records
+    )
 
 
 def test_v6_forwarder_optional_sample_never_fabricates_eof(tmp_path):
@@ -962,3 +983,142 @@ def test_v6_forwarder_optional_sample_never_fabricates_eof(tmp_path):
     instance.heartbeat(eof_only=True, sender=acknowledge)
     assert marks[-1]["healthy"] is False  # truncated, never suppressed
     assert instance.review.exists()
+
+
+def test_v6_forwarder_drains_backlog_without_idle_delay(tmp_path, monkeypatch):
+    forward = load_module("lab_runtime.lab_forward_drain", "forwarder.py")
+    archives = tmp_path / "archives.json"
+    archives.write_bytes(b"")
+    config = {
+        "service_url": "https://lab.example",
+        "token": "x" * 64,
+        "ca_file": str(tmp_path / "ca.crt"),
+        "archives_path": str(archives),
+        "state_dir": str(tmp_path / "state"),
+    }
+    config_path = tmp_path / "forwarder.json"
+    config_path.write_text(json.dumps(config))
+    config_path.chmod(0o600)
+    original = forward.Forwarder
+    sizes = []
+    sleeps = []
+
+    def start(config):
+        instance = original(config)
+        archives.write_bytes(b'{"fresh":1}\n' * 21)
+
+        def deliver(envelope):
+            size = len(json.loads(instance.spool.read_text())["records"])
+            sizes.append(size)
+            return dict(
+                accepted=size, duplicates=0, quarantined=0, ignored=0
+            )
+
+        instance.send = deliver
+        instance.send_transport = lambda envelope: {"accepted": True}
+        return instance
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 4:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(forward, "Forwarder", start)
+    monkeypatch.setattr(forward.time, "sleep", sleep)
+    monkeypatch.setattr(sys, "argv", ["forwarder", "--config", str(config_path)])
+
+    with pytest.raises(KeyboardInterrupt):
+        forward.main()
+
+    assert sizes == [8, 8, 5]
+    assert sleeps == [0.05, 0.05, 0.05, 1.0]
+
+
+def test_v6_ingress_recovery_is_bounded(enrolled_live, monkeypatch):
+    adapter, current, start = enrolled_live
+    current[0] = start + 335
+    original = adapter._recover_pending
+    limits = []
+
+    def tracked(**kwargs):
+        limits.append(kwargs.get("limit"))
+        return original(**kwargs)
+
+    monkeypatch.setattr(adapter, "_recover_pending", tracked)
+
+    result = adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [
+            {
+                "offset": 1000 + i,
+                "raw": raw_event("2026-11-28T00:05:20Z"),
+            }
+            for i in range(12)
+        ],
+    })
+
+    assert result["accepted"] == 12
+    assert limits == [8]
+
+    with adapter.connection() as db:
+        pending = db.execute(
+            "SELECT count(*) FROM raw_events WHERE status='PENDING'"
+        ).fetchone()[0]
+
+    assert pending == 4
+    adapter._recover_pending(limit=64)
+
+    with adapter.connection() as db:
+        pending = db.execute(
+            "SELECT count(*) FROM raw_events WHERE status='PENDING'"
+        ).fetchone()[0]
+
+    assert pending == 0
+
+
+def test_v6_recovery_deadline_preserves_pending(
+    enrolled_live, monkeypatch
+):
+    adapter, current, start = enrolled_live
+    current[0] = start + 335
+
+    original = adapter._recover_pending
+
+    monkeypatch.setattr(
+        adapter, "_recover_pending", lambda **kwargs: None
+    )
+
+    result = adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [
+            {
+                "offset": 2000 + i,
+                "raw": raw_event("2026-11-28T00:05:20Z"),
+            }
+            for i in range(5)
+        ],
+    })
+
+    assert result["accepted"] == 5
+
+    def pending_count():
+        with adapter.connection() as db:
+            return db.execute(
+                "SELECT count(*) FROM raw_events "
+                "WHERE status='PENDING'"
+            ).fetchone()[0]
+
+    assert pending_count() == 5
+
+    monkeypatch.setattr(
+        adapter, "_recover_pending", original
+    )
+
+    # Expired budget allows one recovery item to make progress.
+    adapter._recover_pending(limit=64, deadline=0)
+
+    assert pending_count() == 4
+
+    adapter._recover_pending(limit=64)
+
+    assert pending_count() == 0

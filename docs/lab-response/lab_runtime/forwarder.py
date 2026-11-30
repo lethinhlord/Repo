@@ -253,10 +253,12 @@ def main():
     print(json.dumps({"status": "FORWARDER_STARTED", "scope": "FRESH_ARCHIVES_ONLY"}), flush=True)
     heartbeat_at = 0
     while True:
+        progressed = False
         try:
             delivered = instance.prepare()
             if delivered:
                 result = instance.deliver()
+                progressed = True
                 print(json.dumps({"status": "BATCH_ACKNOWLEDGED", "result": result}), flush=True)
             elapsed = time.time() - heartbeat_at
             if elapsed >= 5:
@@ -279,12 +281,15 @@ def main():
             )
             raise SystemExit(2) from None
         except OSError as exc:
+            progressed = False
             # Network/temporary file IO fails retain pending bytes and retry, never advance cursor.
             print(
                 json.dumps({"status": "RETRY_PENDING", "error_type": type(exc).__name__}),
                 flush=True,
             )
-        time.sleep(poll)
+        # Drain acknowledged backlog without imposing the idle delay.
+        # A short yield prevents a tight loop under sustained input.
+        time.sleep(min(poll, 0.05) if progressed else poll)
 
 
 if __name__ == "__main__":

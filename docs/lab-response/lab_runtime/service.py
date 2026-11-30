@@ -509,7 +509,10 @@ class Control:
         if digest(current) != digest(record):
             self.accept_incident(current)
             return "live:conflicting_closure"
-        if current.get("quality_status") != "COMPLETE" or row.get("observation_quality") != "COMPLETE":
+        if (
+            current.get("quality_status") != "COMPLETE"
+            or row.get("observation_quality") != "COMPLETE"
+        ):
             return "incomplete_evidence"
         if not -5 <= time.time() - instant(row["end_time"]) <= 600:
             return "incident_not_fresh"
@@ -552,7 +555,10 @@ class Control:
                             if self.mode() != initial_mode:
                                 # A guard can disarm or persist a revocation. Never replace it.
                                 break
-                            if reason in {"live:dispatch_pending_raw", "live:dispatch_proof_unavailable"}:
+                            if reason in {
+                                "live:dispatch_pending_raw",
+                                "live:dispatch_proof_unavailable",
+                            }:
                                 # Temporary transport/recovery condition: retry the decision
                                 # on a later tick, still subject to its original freshness.
                                 break
