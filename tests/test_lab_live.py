@@ -681,3 +681,284 @@ def test_forwarder_empty_ack_cannot_commit_cursor(tmp_path):
     with pytest.raises(ValueError, match="acknowledge"):
         instance.deliver(sender=lambda envelope: {})
     assert instance.spool.exists() and instance.state.read_bytes() == original
+
+
+
+def test_forwarder_bounded_batch_preserves_all_records(tmp_path):
+    from lab_runtime.wire import verify_envelope
+
+    forward = load_module(
+        "lab_runtime.lab_forward_bounded_batch",
+        "forwarder.py",
+    )
+
+    archives = tmp_path / "archives.json"
+    archives.write_bytes(b"")
+
+    instance = forward.Forwarder({
+        "service_url": "https://lab.example",
+        "token": "x" * 64,
+        "ca_file": str(tmp_path / "ca.crt"),
+        "archives_path": str(archives),
+        "state_dir": str(tmp_path / "state"),
+    })
+
+    with archives.open("ab") as output:
+        for i in range(21):
+            output.write(
+                json.dumps({"sequence": i}).encode() + bytes([10])
+            )
+
+    received = []
+    sizes = []
+    marks = []
+
+    def acknowledge(envelope):
+        body = verify_envelope(
+            envelope, "x" * 64, tmp_path / "nonces.db"
+        )
+        records = body["records"]
+        sizes.append(len(records))
+        received.extend(r["raw"]["sequence"] for r in records)
+        return {
+            "accepted": len(records),
+            "duplicates": 0,
+            "ignored": 0,
+            "quarantined": 0,
+        }
+
+    def transport_sender(envelope):
+        marks.append(verify_envelope(
+            envelope, "x" * 64, tmp_path / "nonces.db"
+        ))
+        return {"accepted": True}
+
+    while instance.prepare():
+        instance.deliver(sender=acknowledge)
+        instance.heartbeat(sender=transport_sender)
+
+    assert sizes == [8, 8, 5]
+    assert received == list(range(21))
+    assert [m["eof"] for m in marks] == [False, False, True]
+    assert all(m["healthy"] for m in marks)
+    assert all(
+        a["offset"] < b["offset"]
+        for a, b in zip(marks, marks[1:])
+    )
+    assert not instance.spool.exists()
+    assert json.loads(instance.state.read_text())["offset"] == (
+        archives.stat().st_size
+    )
+
+
+
+def test_bounded_finalize_prioritizes_new_windows(enrolled_live, monkeypatch):
+    adapter, current, start = enrolled_live
+
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    old = adapter.finalize()
+    assert len(old) == 1
+
+    stream = "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc"
+
+    for offset, at, timestamp in [
+        (1000, 670, "2026-11-28T00:10:10Z"),
+        (2000, 930, "2026-11-28T00:15:10Z"),
+    ]:
+        current[0] = start + at
+        adapter.ingest({
+            "stream_id": stream,
+            "records": [{
+                "offset": offset,
+                "raw": raw_event(timestamp),
+            }],
+        })
+
+    current[0] = start + 1261
+    transport_mark(adapter, start, current[0])
+
+    with adapter.connection() as db:
+        ids = {
+            row[0]: row[1]
+            for row in db.execute(
+                "SELECT occurrence,alert_id FROM raw_events"
+            )
+        }
+        assert db.execute(
+            "SELECT count(*) FROM finalized"
+        ).fetchone()[0] == 1
+
+    original = adapter.features.finalize_window
+    called = []
+
+    def tracked(alert_id, **kwargs):
+        called.append(alert_id)
+        return original(alert_id, **kwargs)
+
+    monkeypatch.setattr(
+        adapter.features, "finalize_window", tracked
+    )
+
+    adapter.finalize(max_windows=1, max_returns=64)
+    assert called[-1] == ids[stream + ":1000"]
+
+    adapter.finalize(max_windows=1, max_returns=64)
+    assert called[-1] == ids[stream + ":0"]
+
+    adapter.finalize(max_windows=1, max_returns=64)
+    assert called[-1] == ids[stream + ":2000"]
+
+    with adapter.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM finalized"
+        ).fetchone()[0] == 3
+
+
+def test_bounded_finalize_keeps_watermark_guard(enrolled_live):
+    adapter, current, start = enrolled_live
+
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0], eof=False)
+
+    assert adapter.finalize(
+        max_windows=1, max_returns=64
+    ) == []
+
+    current[0] = start + 691
+
+    result = adapter.finalize(
+        max_windows=1, max_returns=64
+    )
+
+    assert len(result) == 1
+    assert result[0]["quality_status"] == "PARTIAL"
+    assert "live:transport_watermark_unproven" in (
+        result[0]["incident"]["review_reasons"]
+    )
+
+
+
+def test_v5_targeted_recheck_keeps_cursors_and_detects_late_input(enrolled_live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    record = adapter.finalize(max_windows=1, max_returns=64)[0]
+    key = record["incident"]["incident_id"]
+    with adapter.connection() as db:
+        cursors = dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall())
+    checked, reason = adapter.dispatch_snapshot(key, start + 660)
+    assert reason is None and checked == record
+    with adapter.connection() as db:
+        assert dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall()) == cursors
+    current[0] = start + 665
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{"offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}],
+    })
+    assert adapter.dispatch_snapshot(key, start + 660) == (None, "live:late_input_since_arm")
+    # If that receipt predates the authorization epoch, the targeted core check
+    # must still invalidate the changed closure instead of trusting the cache.
+    checked, reason = adapter.dispatch_snapshot(key, start + 666)
+    assert reason is None
+    assert checked["quality_status"] == "PARTIAL"
+    assert "live:closure_invalidated" in checked["incident"]["review_reasons"]
+
+
+
+def test_v5_pending_raw_blocks_bounded_closure(enrolled_live, monkeypatch):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    with adapter.connection() as db:
+        db.execute("UPDATE raw_events SET status='PENDING'")
+    monkeypatch.setattr(adapter, "_recover_pending", lambda **kwargs: None)
+    assert adapter.finalize(max_windows=1, max_returns=64) == []
+    assert adapter.dispatch_snapshot("unknown", start + 660) == (None, "live:dispatch_pending_raw")
+    with adapter.connection() as db:
+        assert db.execute("SELECT count(*) FROM finalized").fetchone()[0] == 0
+
+
+
+def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatch(enrolled_live, live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    current[0] = start + 665
+    transport_mark(adapter, start, current[0], eof=False)
+    restarted = live.LiveAdapter(adapter.root, clock=lambda: current[0])
+    result = restarted.finalize()[0]
+    assert result["quality_status"] == "COMPLETE"
+    assert result["transport_proof"]["eof"] is True
+    assert result["transport_proof"]["observed_at"] == start + 661
+    assert restarted.status()["transport"]["latest"]["eof"] is False
+    assert restarted.dispatch_snapshot(result["incident"]["incident_id"], start + 660) == (
+        None, "live:dispatch_proof_unavailable"
+    )
+    current[0] = start + 666
+    transport_mark(restarted, start, current[0])
+    assert restarted.dispatch_snapshot(result["incident"]["incident_id"], start + 660) == (result, None)
+
+
+@pytest.mark.parametrize("failure", ["stale", "before_close", "gap", "foreign_stream", "late_bucket_input"])
+def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
+    adapter, current, start = enrolled_live
+    current[0] = start + (659 if failure == "before_close" else 661)
+    transport_mark(adapter, start, current[0])
+    if failure == "late_bucket_input":
+        current[0] = start + 662
+        adapter.ingest({
+            "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+            "records": [{"offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}],
+        })
+    if failure == "gap":
+        current[0] = start + 662
+        transport_mark(adapter, start, current[0], healthy=False, eof=False)
+    if failure == "foreign_stream":
+        current[0] = start + 665
+        body = dict(adapter.status()["transport"]["latest"],
+                    stream_id="a0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+                    started_at=current[0], observed_at=current[0], eof=False)
+        adapter.transport(body)
+    else:
+        current[0] = start + (678 if failure == "stale" else 665)
+        transport_mark(adapter, start, current[0], eof=False)
+    assert adapter.finalize() == []
+    current[0] = start + 691
+    records = adapter.finalize()
+    assert records and all(r["quality_status"] == "PARTIAL" for r in records)
+    assert all("live:transport_watermark_unproven" in r["incident"]["review_reasons"] for r in records)
+
+
+def test_v6_forwarder_optional_sample_never_fabricates_eof(tmp_path):
+    from lab_runtime.wire import verify_envelope
+
+    forward = load_module("lab_runtime.lab_forward_v6", "forwarder.py")
+    archives = tmp_path / "archives.json"
+    archives.write_bytes(b"")
+    instance = forward.Forwarder({
+        "service_url": "https://lab.example",
+        "token": "x" * 64,
+        "ca_file": str(tmp_path / "ca.crt"),
+        "archives_path": str(archives),
+        "state_dir": str(tmp_path / "state"),
+    })
+    marks = []
+
+    def acknowledge(envelope):
+        marks.append(verify_envelope(envelope, "x" * 64, tmp_path / "auth.db"))
+        return {"accepted": True}
+
+    archives.write_bytes(b'{"new":1}\n')
+    assert instance.prepare()
+    assert instance.heartbeat(eof_only=True, sender=acknowledge) is None
+    assert marks == []
+    instance.deliver(sender=lambda envelope: {
+        "accepted": 1, "duplicates": 0, "quarantined": 0, "ignored": 0,
+    })
+    instance.heartbeat(eof_only=True, sender=acknowledge)
+    assert marks[-1]["eof"] is True and marks[-1]["healthy"] is True
+    archives.write_bytes(b'')
+    instance.heartbeat(eof_only=True, sender=acknowledge)
+    assert marks[-1]["healthy"] is False  # truncated, never suppressed
+    assert instance.review.exists()

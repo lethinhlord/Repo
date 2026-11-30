@@ -16,6 +16,11 @@ from pathlib import Path
 
 from .wire import MAX_BODY, MAX_RECORDS, canonical, sign_envelope
 
+# Bound synchronous feature derivation work per archive batch.
+# Keep the wire protocol's existing maximum unchanged.
+FORWARDER_BATCH_LIMIT = min(8, MAX_RECORDS)
+
+
 
 def atomic_json(path, document):
     path = Path(path)
@@ -98,7 +103,7 @@ class Forwarder:
             source.seek(checkpoint["offset"])
             next_state = dict(checkpoint)
             records, size = [], 0
-            while len(records) < MAX_RECORDS:
+            while len(records) < FORWARDER_BATCH_LIMIT:
                 offset = source.tell()
                 line = source.readline(MAX_BODY + 1)
                 if len(line) > MAX_BODY:
@@ -169,7 +174,7 @@ class Forwarder:
         if not self.review.exists():
             atomic_json(self.review, {"reason": reason, "observed_at": time.time()})
 
-    def heartbeat(self, *, healthy=True, reason=None, sender=None):
+    def heartbeat(self, *, healthy=True, reason=None, sender=None, eof_only=False):
         checkpoint = json.loads(self.state.read_text())
         observed_at = time.time()
         eof = False
@@ -191,6 +196,9 @@ class Forwarder:
                         and not checkpoint["skip_partial"]
                         and not self.spool.exists()
                     )
+        # Optional catch-up sampling must not suppress unhealthy reports.
+        if eof_only and healthy and not eof:
+            return None
         body = {
             "stream_id": checkpoint["stream_id"],
             "started_at": checkpoint["started_at"],
@@ -204,6 +212,7 @@ class Forwarder:
         response = (sender or self.send_transport)(sign_envelope(body, self.config["token"]))
         if not isinstance(response, dict) or response.get("accepted") is not True:
             raise ValueError("service did not acknowledge source transport proof")
+        print(json.dumps({"status": "TRANSPORT_ACKNOWLEDGED", **body}), flush=True)
         return response
 
     def send(self, envelope):
@@ -245,12 +254,19 @@ def main():
     heartbeat_at = 0
     while True:
         try:
-            if instance.prepare():
+            delivered = instance.prepare()
+            if delivered:
                 result = instance.deliver()
                 print(json.dumps({"status": "BATCH_ACKNOWLEDGED", "result": result}), flush=True)
-            if time.time() - heartbeat_at >= 5:
+            elapsed = time.time() - heartbeat_at
+            if elapsed >= 5:
                 instance.heartbeat()
                 heartbeat_at = time.time()
+            elif delivered and elapsed >= 1:
+                # Sample real EOF after an acknowledged batch rather than
+                # waiting for the periodic heartbeat to miss a catch-up.
+                if instance.heartbeat(eof_only=True) is not None:
+                    heartbeat_at = time.time()
         except ValueError:
             # Source errors persist REVIEW locally and notify the service with a signed
             # unhealthy mark. If the network is down, missing fresh marks also fail closed.

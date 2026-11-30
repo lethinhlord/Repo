@@ -412,3 +412,121 @@ def test_two_polls_reuse_one_http_connection_without_weakening_roles(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(5)
+
+
+class DispatchLiveStub:
+    def __init__(self, record):
+        import threading
+        self.lock = threading.RLock()
+        self.record = record
+        self.reason = None
+        self.calls = []
+
+    def finalize(self, **kwargs):
+        self.calls.append(kwargs)
+        return [self.record]
+
+    def dispatch_snapshot(self, incident_id, armed_at):
+        return (None, self.reason) if self.reason else (self.record, None)
+
+    def status(self):
+        return {}
+
+
+def test_v5_authorized_bounded_and_rechecked_before_delivery(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+    assert c.tick("v5")["jobs_created"] == 1
+    assert c.live.calls == [{"max_windows": 24, "max_returns": 64}]
+    c.live.reason = "live:dispatch_proof_unavailable"
+    assert enroll(c)["jobs"] == []
+    assert c.state()["jobs"][0]["status"] == "QUEUED"
+    c.live.reason = None
+    assert len(enroll(c)["jobs"]) == 1
+
+
+def test_v5_prearm_backlog_cannot_create_job(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time() - 1
+    c.live = DispatchLiveStub(row)
+    c.arm()
+    assert c.tick("v5")["jobs_created"] == 0
+    assert "live:incident_precedes_arm" in c.state()["decisions"][0]["reasons"]
+
+
+def test_v5_changed_closure_before_delivery_revokes(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+    assert c.tick("v5")["jobs_created"] == 1
+    changed = json.loads(json.dumps(row))
+    changed["quality_status"] = "PARTIAL"
+    changed["incident"]["observation_quality"] = "PARTIAL"
+    changed["incident"]["review_reasons"] = ["live:closure_invalidated"]
+    c.live.record = changed
+    assert enroll(c)["jobs"] == []
+    assert c.mode() == "SHADOW"
+    assert c.state()["jobs"][0]["status"] == "CANCELLED_UNDELIVERED"
+    assert c.state()["decisions"][0]["disposition"] == "REVOKED_REQUIRES_REVIEW"
+
+
+def test_v5_late_input_stops_epoch_before_delivery(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+    assert c.tick("v5")["jobs_created"] == 1
+    c.live.reason = "live:late_input_since_arm"
+    assert enroll(c)["jobs"] == []
+    assert c.mode() == "SHADOW"
+    assert c.state()["jobs"][0]["status"] == "CANCELLED_UNDELIVERED"
+
+
+
+def test_v5_temporary_transport_guard_defers_without_consuming_decision(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = time.time()
+    c.live = DispatchLiveStub(row)
+    c.live.reason = "live:dispatch_proof_unavailable"
+    tick = c.tick("blocked")
+    assert tick["jobs_created"] == 0 and tick["more_pending_decisions"]
+    assert c.state()["decisions"] == []
+    c.live.reason = None
+    assert c.tick("retry")["jobs_created"] == 1
+
+
+def test_v5_poll_never_delivers_expired_incident(tmp_path, monkeypatch):
+    c = engine(tmp_path)
+    current = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: current[0])
+    enroll(c)
+    c.arm()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    row["incident"]["start_time"] = current[0]
+    c.live = DispatchLiveStub(row)
+    current[0] += 590
+    enroll(c)
+    assert c.tick("v5")["jobs_created"] == 1
+    current[0] += 11
+    assert enroll(c)["jobs"] == []
+    assert c.state()["jobs"][0]["status"] == "QUEUED"
