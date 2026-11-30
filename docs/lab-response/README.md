@@ -4,8 +4,8 @@
 [Kiên - AutoResponse.txt](Ki%C3%AAn%20-%20AutoResponse.txt).
 Tài liệu bao gồm lấy code/model từ GitHub, cấu hình riêng tại lab, baseline native
 mới, Docker, Windows SYSTEM executor, Wazuh forwarder, n8n, kiểm chứng tác động
-và khôi phục TTL. Tag dự kiến `lab-response-v1.0.2` gồm các sửa đổi đến
-`a64f42e` và bước duyệt Account theo bằng chứng. Chỉ dùng sau khi tag được
+và khôi phục TTL. Tag `lab-response-v1.0.2` gồm các sửa đổi của Kiên đến
+`d0ccec5` và bước duyệt Account theo bằng chứng. Chỉ dùng sau khi tag được
 công bố trên GitHub và SHA của checkout khớp với SHA công bố cho release.
 Nếu đã có bundle, làm phần 3B để giữ state, credential, journal và checkpoint.
 Nếu SOC-AI chưa có n8n, làm phần3A của hướng dẫn: cài ngay trên SOC-AI, lưu volume

@@ -15,7 +15,7 @@ Thực hiện các phần theo thứ tự; không ghép lệnh từ runbook coll
 | `install-forwarder.sh` | Cài reader Archives trên Wazuh manager dưới tài khoản riêng |
 | `labctl.py` | Operator CLI qua TLS: kiểm tra trạng thái, arm/disarm, thử chức năng, review-account, approve-account và export |
 
-Tag dự kiến là `lab-response-v1.0.2`, gồm các sửa đổi đến `a64f42e` và quy trình
+Tag `lab-response-v1.0.2` gồm các sửa đổi của Kiên đến `d0ccec5` và quy trình
 duyệt Account theo SID và SHA-256 của bằng chứng. Chỉ triển khai khi tag có trên
 GitHub và SHA của checkout trùng SHA đầy đủ do người phát hành công bố.
 Bundle Windows/forwarder là cấu hình riêng sinh tại lab và chuyển qua kênh xác thực;

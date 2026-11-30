@@ -400,7 +400,7 @@ class Control:
             blockers.add("missing_native_windows_security")
         incident = record["incident"]
         blockers.update(incident.get("review_reasons", []))
-        if record.get("closure_error") or record.get("quality_status", "COMPLETE") != "COMPLETE":
+        if record.get("closure_error") or record.get("quality_status") != "COMPLETE":
             blockers.add("incomplete_evidence")
         return dict(
             **decision, approval_policy=ACCOUNT_APPROVAL_POLICY,
@@ -420,15 +420,18 @@ class Control:
         if digest(record) != reviewed_hash:
             return "reviewed account evidence changed"
         incident = record["incident"]
-        if self.live is not None:
-            current, reason = self.live.dispatch_snapshot(
-                incident["incident_id"], instant(incident["start_time"])
-            )
-            if reason:
-                return reason
-            if (not current or current.get("quality_status") != "COMPLETE"
-                    or digest(current) != reviewed_hash):
-                return "live account snapshot no longer matches reviewed evidence"
+        if self.live is None:
+            return "live:dispatch_proof_unavailable"
+        current, reason = self.live.dispatch_snapshot(
+            incident["incident_id"], instant(incident["start_time"])
+        )
+        if reason:
+            return reason
+        if (
+            not current or current.get("quality_status") != "COMPLETE"
+            or digest(current) != reviewed_hash
+        ):
+            return "live account snapshot no longer matches reviewed evidence"
         if not -5 <= time.time() - instant(incident["end_time"]) <= 600:
             return "incident_not_fresh"
         return None
@@ -442,8 +445,8 @@ class Control:
                 raise ValueError(error)
             review = self._account_review(record, execution_id)
             if review["approval_blockers"]:
-                raise ValueError("account approval blocked: " +
-                                 ", ".join(review["approval_blockers"]))
+                blockers = ", ".join(review["approval_blockers"])
+                raise ValueError(f"account approval blocked: {blockers}")
             if body["target"] not in review["account_target_sids"]:
                 raise ValueError("SID is not proven by native events in this incident")
             consent = body.get("accept_single_source_risk", False)

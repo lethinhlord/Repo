@@ -490,6 +490,18 @@ def test_account_rechecks_live_snapshot_before_each_dispatch(account, stage, cha
             assert enroll(account)["jobs"][0]["operation_id"] == job["operation_id"]
 
 
+def test_account_losing_live_adapter_blocks_approval_and_delivery(account):
+    body = approval_request(account_review(account))
+    adapter = account.live
+    account.live = None
+    with pytest.raises(ValueError, match="dispatch_proof_unavailable"):
+        account.approve_account(body)
+    account.live = adapter
+    account.approve_account(body)
+    account.live = None
+    assert enroll(account)["jobs"] == []
+
+
 def test_account_legacy_approval_without_bound_evidence_cannot_deliver(account):
     # This constructs the persisted job format from the previous release.
     account.tick("legacy-workflow")

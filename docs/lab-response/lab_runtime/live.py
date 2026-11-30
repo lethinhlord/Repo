@@ -218,7 +218,7 @@ class LiveAdapter:
                         counts["quarantined"] += 1
                     else:
                         counts["accepted"] += 1
-            self._recover_pending()
+            self._recover_pending(limit=8)
         return counts
 
     def transport(self, body):
@@ -380,7 +380,7 @@ class LiveAdapter:
             reasons.append("live:transport_watermark_unproven")
         return mark, reasons
 
-    def _recover_pending(self, *, limit=None):
+    def _recover_pending(self, *, limit=None, deadline=None):
         with self.connection() as db:
             query = (
                 "SELECT * FROM raw_events WHERE status='PENDING' "
@@ -390,7 +390,9 @@ class LiveAdapter:
                 query + " LIMIT ?" if limit is not None else query,
                 (limit,) if limit is not None else (),
             ).fetchall()
-        for row in pending:
+        for index, row in enumerate(pending):
+            if index and deadline is not None and time.monotonic() >= deadline:
+                break
             raw = json.loads(row["raw_json"])
             envelope = dict(raw, id=row["alert_id"])
             envelope.setdefault("rule", {"id": "archive-raw", "level": 0})
@@ -445,7 +447,10 @@ class LiveAdapter:
         with self.timed_lock("finalize"):
             now = self.clock()
             if target_id is None:
-                self._recover_pending(limit=64 if max_windows is not None else None)
+                self._recover_pending(
+                    limit=64 if max_windows is not None else None,
+                    deadline=started + 2 if max_windows is not None else None,
+                )
             # A durable raw receipt without derived features is not complete evidence.
             with self.connection() as db:
                 if db.execute("SELECT 1 FROM raw_events WHERE status='PENDING' LIMIT 1").fetchone():
@@ -718,7 +723,10 @@ class LiveAdapter:
             t = self._transport_status()
             mark = t["latest"] or {}
             if not (
-                self.baseline_verified and t["fresh"] and mark.get("healthy") and mark.get("eof")
+                self.baseline_verified
+                and t["fresh"]
+                and mark.get("healthy")
+                and mark.get("eof")
             ):
                 return None, "live:dispatch_proof_unavailable"
             rows = self.finalize(incident_id=incident_id)
