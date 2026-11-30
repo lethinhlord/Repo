@@ -1122,3 +1122,220 @@ def test_v6_recovery_deadline_preserves_pending(
     adapter._recover_pending(limit=64)
 
     assert pending_count() == 0
+
+
+def test_v6_finalize_does_not_start_anchor_after_budget(
+    enrolled_live, monkeypatch
+):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+
+    import time
+
+    monotonic_start = time.monotonic()
+    ticks = iter([monotonic_start] + [monotonic_start + 3] * 100)
+
+    monkeypatch.setattr(
+        time, "monotonic", lambda: next(ticks, monotonic_start + 3)
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("anchor started after deadline")
+
+    monkeypatch.setattr(
+        adapter.features, "finalize_window", forbidden
+    )
+
+    assert adapter.finalize(
+        max_windows=24, max_returns=64
+    ) == []
+
+    with adapter.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM finalized"
+        ).fetchone()[0] == 0
+
+        assert db.execute(
+            "SELECT count(*) FROM raw_events "
+            "WHERE status='INGESTED'"
+        ).fetchone()[0] == 1
+
+
+def test_v6_outbox_survives_restart_and_requires_exact_ack(
+    enrolled_live, live
+):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+
+    records = adapter.finalize(max_windows=24, max_returns=64)
+    assert len(records) == 1
+
+    record = records[0]
+
+    restarted = live.LiveAdapter(
+        adapter.root, clock=lambda: current[0]
+    )
+
+    assert restarted.finalize(
+        max_windows=24, max_returns=64
+    ) == records
+
+    stale = json.loads(json.dumps(record))
+    stale["quality_status"] = "PARTIAL"
+
+    assert restarted.acknowledge_finalized(stale) is False
+    assert restarted.acknowledge_finalized(record) is True
+
+    assert restarted.finalize(
+        max_windows=24, max_returns=64
+    ) == []
+
+    # Full historical export must remain available.
+    assert restarted.finalize() == records
+
+
+def test_v6_outbox_changed_result_invalidates_old_ack(enrolled_live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+
+    original = adapter.finalize(
+        max_windows=24, max_returns=64
+    )[0]
+
+    assert adapter.acknowledge_finalized(original)
+
+    current[0] = start + 665
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{
+            "offset": 1000,
+            "raw": raw_event(
+                "2026-11-28T00:05:25Z",
+                event_id="4625",
+            ),
+        }],
+    })
+
+    changed = adapter.finalize(
+        max_windows=24, max_returns=64
+    )[0]
+
+    assert changed["quality_status"] == "PARTIAL"
+    assert changed != original
+
+    assert adapter.acknowledge_finalized(original) is False
+    assert adapter.acknowledge_finalized(changed) is True
+
+    with adapter.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM delivery_outbox"
+        ).fetchone()[0] == 0
+
+        assert db.execute(
+            "SELECT count(*) FROM finalized"
+        ).fetchone()[0] == 1
+
+
+def test_v6_outbox_migrates_existing_history_only_once(
+    enrolled_live, live
+):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+
+    records = adapter.finalize()
+    assert len(records) == 1
+    record = records[0]
+
+    # Simulate a database created before the outbox upgrade.
+    with adapter.connection() as db:
+        db.execute("DROP TABLE delivery_outbox")
+        db.execute(
+            "DELETE FROM metadata "
+            "WHERE key='outbox_initialized'"
+        )
+
+    restarted = live.LiveAdapter(
+        adapter.root, clock=lambda: current[0]
+    )
+
+    assert restarted.finalize(
+        max_windows=24, max_returns=64
+    ) == records
+
+    assert restarted.acknowledge_finalized(record)
+
+    restarted_again = live.LiveAdapter(
+        adapter.root, clock=lambda: current[0]
+    )
+
+    assert restarted_again.finalize(
+        max_windows=24, max_returns=64
+    ) == []
+
+    assert restarted_again.finalize() == records
+
+
+def test_v6_overdue_heartbeat_precedes_next_batch(
+    tmp_path, monkeypatch
+):
+    forward = load_module(
+        "lab_runtime.lab_forward_heartbeat_priority",
+        "forwarder.py",
+    )
+
+    config_path = tmp_path / "forwarder.json"
+    config_path.write_text('{"poll_seconds":1}')
+    config_path.chmod(0o600)
+
+    current = [100.0]
+    calls = []
+
+    class FakeForwarder:
+        def __init__(self, config):
+            pass
+
+        def prepare(self):
+            calls.append("prepare")
+            return True
+
+        def deliver(self):
+            calls.append("deliver")
+            return dict(
+                accepted=8, duplicates=0,
+                quarantined=0, ignored=0,
+            )
+
+        def heartbeat(self, **kwargs):
+            calls.append("heartbeat")
+            return {"accepted": True}
+
+    def sleep(seconds):
+        if calls.count("deliver") == 2:
+            raise KeyboardInterrupt
+        current[0] += 6
+
+    monkeypatch.setattr(forward, "Forwarder", FakeForwarder)
+    monkeypatch.setattr(
+        forward.time, "monotonic", lambda: current[0]
+    )
+    monkeypatch.setattr(forward.time, "sleep", sleep)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["forwarder", "--config", str(config_path)],
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        forward.main()
+
+    assert calls == [
+        "prepare",
+        "deliver",
+        "heartbeat",
+        "heartbeat",
+        "prepare",
+        "deliver",
+    ]

@@ -14,7 +14,7 @@ import ssl
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -177,6 +177,12 @@ class Control:
                 at REAL, hash TEXT UNIQUE, body TEXT);
             CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at REAL,
                 event TEXT, body TEXT);
+            CREATE INDEX IF NOT EXISTS incidents_pending
+                ON incidents(processed,id);
+            CREATE INDEX IF NOT EXISTS jobs_endpoint_status_expiry
+                ON jobs(endpoint,status,expires);
+            CREATE INDEX IF NOT EXISTS receipts_operation
+                ON receipts(operation,id);
             CREATE UNIQUE INDEX IF NOT EXISTS incident_intent
                 ON jobs(json_extract(body,'$.incident_id'))
                 WHERE json_extract(body,'$.incident_id') IS NOT NULL;
@@ -486,6 +492,18 @@ class Control:
         row = self.db.execute("SELECT value FROM settings WHERE key='armed_at'").fetchone()
         return float(row[0]) if row else None
 
+    @contextmanager
+    def _try_live_lock(self, required=True):
+        if self.live is None or not required:
+            yield True
+            return
+        acquired = self.live.lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self.live.lock.release()
+
     def _live_auto_guard(self, record):
         """Called under control lock and live lock, never from untrusted replay routes."""
         if self.live is None:
@@ -533,6 +551,7 @@ class Control:
                 records = self.live.finalize(max_windows=24, max_returns=64)
                 for record in records:
                     self.accept_incident(record)
+                    self.live.acknowledge_finalized(record)
             delivered_outcomes = len(records) if self.live else 0
             created = 0
             processed = 0
@@ -550,7 +569,9 @@ class Control:
                         decision["reasons"].append("lab_shadow")
                         decision["disposition"] = "ASSISTED"
                     if not decision["reasons"]:
-                        with self.live.lock if self.live is not None else nullcontext():
+                        with self._try_live_lock() as acquired:
+                            if not acquired:
+                                break
                             reason = self._live_auto_guard(record)
                             if self.mode() != initial_mode:
                                 # A guard can disarm or persist a revocation. Never replace it.
@@ -641,12 +662,14 @@ class Control:
             auto_present = self.live is not None and any(
                 json.loads(r["body"]).get("authority") == "AI_AUTO_LAB" for r in jobs
             )
-            with self.live.lock if auto_present else nullcontext():
+            with self._try_live_lock(auto_present) as acquired:
                 deliverable = []
                 checked_auto = False
                 for job_row in jobs:
                     job = json.loads(job_row["body"])
                     if self.live is not None and job.get("authority") == "AI_AUTO_LAB":
+                        if not acquired:
+                            continue
                         if checked_auto or self.mode() != "LAB_AUTHORIZED":
                             continue
                         checked_auto = True
@@ -739,34 +762,48 @@ class Control:
         return {"accepted": True, "functional_verification": "NOT_INFERRED_FROM_RECEIPT"}
 
     def state(self):
+        # Snapshot controller rows under lock, then decode outside it.
+        # Preserve the existing full-export API contract.
         with self.lock:
-            return dict(
-                mode=self.mode(),
-                jobs=[
-                    {**json.loads(row["body"]), "status": row["status"]}
-                    for row in self.db.execute("SELECT * FROM jobs ORDER BY rowid")
-                ],
-                decisions=[
-                    json.loads(row["decision"])
-                    for row in self.db.execute(
-                        "SELECT decision FROM incidents WHERE decision IS NOT NULL"
-                    )
-                ],
-                receipts=[
-                    json.loads(row["body"]) for row in self.db.execute("SELECT body FROM receipts")
-                ],
-                endpoints={
-                    key: {
-                        "ready": self.endpoint_ready(key),
-                        "policy_sha256": self.policy_hashes[key],
-                    }
-                    for key in self.policies
-                },
-                last_error=self.last_error,
-                live=self.live.status() if self.live else None,
-                model=getattr(self, "model_identity", None),
-                **FLAGS,
-            )
+            mode = self.mode()
+            jobs = self.db.execute(
+                "SELECT body,status FROM jobs ORDER BY rowid"
+            ).fetchall()
+            decisions = self.db.execute(
+                "SELECT decision FROM incidents WHERE decision IS NOT NULL"
+            ).fetchall()
+            receipts = self.db.execute(
+                "SELECT body FROM receipts"
+            ).fetchall()
+            endpoints = {
+                key: {
+                    "ready": self.endpoint_ready(key),
+                    "policy_sha256": self.policy_hashes[key],
+                }
+                for key in self.policies
+            }
+            last_error = self.last_error
+            model = getattr(self, "model_identity", None)
+
+        return dict(
+            mode=mode,
+            jobs=[
+                {**json.loads(row["body"]), "status": row["status"]}
+                for row in jobs
+            ],
+            decisions=[
+                json.loads(row["decision"])
+                for row in decisions
+            ],
+            receipts=[
+                json.loads(row["body"]) for row in receipts
+            ],
+            endpoints=endpoints,
+            last_error=last_error,
+            live=self.live.status() if self.live else None,
+            model=model,
+            **FLAGS,
+        )
 
 
 def make_handler(control, *, internal=False):

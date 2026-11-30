@@ -88,10 +88,19 @@ class LiveAdapter:
                 CREATE TABLE IF NOT EXISTS finalized(
                     incident_id TEXT PRIMARY KEY,result_json TEXT NOT NULL,
                     updated_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS delivery_outbox(
+                    incident_id TEXT PRIMARY KEY,
+                    revision TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS raw_events_close ON raw_events(status,close_at);
                 CREATE INDEX IF NOT EXISTS raw_events_time ON raw_events(event_at);
                 CREATE INDEX IF NOT EXISTS raw_events_finalize_cursor
                     ON raw_events(status,received_at,occurrence);
+                CREATE INDEX IF NOT EXISTS raw_events_incident
+                    ON raw_events(incident_id,status,received_at,occurrence);
+                CREATE INDEX IF NOT EXISTS raw_events_received
+                    ON raw_events(received_at,status);
+                CREATE INDEX IF NOT EXISTS raw_events_status_time
+                    ON raw_events(status,event_at);
                 CREATE TABLE IF NOT EXISTS transport_gaps(
                     id INTEGER PRIMARY KEY,start REAL NOT NULL,end REAL,reason TEXT NOT NULL);
             """)
@@ -99,6 +108,21 @@ class LiveAdapter:
             if "provisional_json" not in columns:
                 db.execute("ALTER TABLE raw_events ADD COLUMN provisional_json TEXT")
             db.execute("INSERT OR IGNORE INTO metadata VALUES ('activated_at',?)", (str(clock()),))
+            migrated = db.execute(
+                "SELECT value FROM metadata WHERE key='outbox_initialized'"
+            ).fetchone()
+            if migrated is None:
+                for row in db.execute(
+                    "SELECT incident_id,result_json FROM finalized"
+                ):
+                    revision = hashlib.sha256(row["result_json"].encode()).hexdigest()
+                    db.execute(
+                        "INSERT OR IGNORE INTO delivery_outbox VALUES (?,?)",
+                        (row["incident_id"], revision),
+                    )
+                db.execute(
+                    "INSERT INTO metadata VALUES ('outbox_initialized','1')"
+                )
             self.activated_at = float(
                 db.execute(
                     "SELECT value FROM metadata WHERE key='activated_at'",
@@ -218,7 +242,10 @@ class LiveAdapter:
                         counts["quarantined"] += 1
                     else:
                         counts["accepted"] += 1
-            self._recover_pending(limit=8)
+            self._recover_pending(
+                limit=8,
+                deadline=time.monotonic() + 2,
+            )
         return counts
 
     def transport(self, body):
@@ -423,6 +450,34 @@ class LiveAdapter:
                         (str(exc)[:1000], row["occurrence"]),
                     )
 
+    @staticmethod
+    def _publish_finalized(db, incident_id, record, now):
+        payload = canonical(record).decode()
+        previous = db.execute(
+            "SELECT result_json FROM finalized WHERE incident_id=?",
+            (incident_id,),
+        ).fetchone()
+        if previous is not None and previous[0] == payload:
+            return
+        revision = hashlib.sha256(payload.encode()).hexdigest()
+        db.execute(
+            "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
+            (incident_id, payload, now),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO delivery_outbox VALUES (?,?)",
+            (incident_id, revision),
+        )
+
+    def acknowledge_finalized(self, record):
+        key = record["incident"]["incident_id"]
+        revision = hashlib.sha256(canonical(record)).hexdigest()
+        with self.connection() as db:
+            return db.execute(
+                "DELETE FROM delivery_outbox WHERE incident_id=? AND revision=?",
+                (key, revision),
+            ).rowcount == 1
+
     def finalize(self, *, max_windows=None, max_returns=None, incident_id=None):
         """Reconcile native windows; SHADOW may paginate without dropping evidence.
 
@@ -540,7 +595,7 @@ class LiveAdapter:
                 # Bounded SHADOW ticks yield instead of monopolizing an n8n
                 # request. Remember the *last attempted* row, never a skipped
                 # row after this time budget.
-                if max_windows is not None and attempted and time.monotonic() - started > 2:
+                if max_windows is not None and time.monotonic() - started >= 2:
                     break
                 attempted.append(anchor)
                 incident_id = anchor["incident_id"]
@@ -595,10 +650,7 @@ class LiveAdapter:
                                 self._review(record, previous["incident"]["review_reasons"])
                             if transport_reasons:
                                 self._review(record, transport_reasons)
-                        db.execute(
-                            "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
-                            (incident_id, canonical(record).decode(), now),
-                        )
+                        self._publish_finalized(db, incident_id, record, now)
                 except (FeatureStateConflictError, ValueError, RuntimeError) as exc:
                     # Preserve an existing outcome, but revoke its eligibility on changed/late raw.
                     with self.connection() as db:
@@ -634,10 +686,7 @@ class LiveAdapter:
                                 )
                             )
                             record.setdefault("closure_error", str(exc)[:1000])
-                            db.execute(
-                                "INSERT OR REPLACE INTO finalized VALUES (?,?,?)",
-                                (incident_id, canonical(record).decode(), now),
-                            )
+                            self._publish_finalized(db, incident_id, record, now)
                         db.execute(
                             "UPDATE raw_events SET error=? WHERE incident_id=?",
                             (str(exc)[:1000], incident_id),
@@ -667,40 +716,17 @@ class LiveAdapter:
                         "INSERT OR REPLACE INTO metadata(key,value) VALUES ('finalize_lane',?)",
                         (lane,),
                     )
-                # Return modified outcomes immediately, including a late-evidence
-                # revocation. Also rotate over all persisted results so a crash
-                # between finalize() and Control.accept_incident() is recoverable.
-                touched = sorted(done)
+                # Deliver durable unacknowledged revisions only.
                 results = {}
-                for incident_id in touched:
-                    row = db.execute(
-                        "SELECT result_json FROM finalized WHERE incident_id=?",
-                        (incident_id,),
-                    ).fetchone()
-                    if row:
-                        results[incident_id] = json.loads(row[0])
-                previous = db.execute(
-                    "SELECT value FROM metadata WHERE key='delivery_cursor'"
-                ).fetchone()
-                after = previous[0] if previous else ""
                 page = db.execute(
-                    "SELECT incident_id,result_json FROM finalized "
-                    "WHERE incident_id>? ORDER BY incident_id LIMIT ?",
-                    (after, max_returns),
+                    "SELECT f.incident_id,f.result_json "
+                    "FROM delivery_outbox o JOIN finalized f "
+                    "ON f.incident_id=o.incident_id "
+                    "ORDER BY o.rowid LIMIT ?",
+                    (max_returns,),
                 ).fetchall()
-                if not page and after:
-                    page = db.execute(
-                        "SELECT incident_id,result_json FROM finalized "
-                        "ORDER BY incident_id LIMIT ?",
-                        (max_returns,),
-                    ).fetchall()
-                if page:
-                    db.execute(
-                        "INSERT OR REPLACE INTO metadata(key,value) VALUES ('delivery_cursor',?)",
-                        (page[-1]["incident_id"],),
-                    )
                 for row in page:
-                    results.setdefault(row["incident_id"], json.loads(row["result_json"]))
+                    results[row["incident_id"]] = json.loads(row["result_json"])
                 return list(results.values())
 
     def dispatch_snapshot(self, incident_id, armed_at):
