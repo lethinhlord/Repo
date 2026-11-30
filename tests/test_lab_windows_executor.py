@@ -375,14 +375,19 @@ function Get-NetFirewallProfile($Name,$PolicyStore,$ErrorAction){
  if($Name){return $script:profiles[$Name]};return $script:profiles.Values
 }
 function Get-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- if($Name){if($script:rules.ContainsKey($Name)){return $script:rules[$Name]};return}
+ if($Name){
+  foreach($n in @($Name)){
+   if($script:rules.ContainsKey($n)){ $script:rules[$n] }
+  }
+  return
+ }
  return $script:rules.Values
 }
 function Disable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- $script:rules[$Name].Enabled='False'
+ foreach($n in @($Name)){ $script:rules[$n].Enabled='False' }
 }
 function Enable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- $script:rules[$Name].Enabled='True'
+ foreach($n in @($Name)){ $script:rules[$n].Enabled='True' }
 }
 function Set-NetFirewallProfile($Profile,$Enabled,$DefaultInboundAction,
  $DefaultOutboundAction,$PolicyStore,$ErrorAction){
@@ -409,7 +414,8 @@ function Get-NetFirewallPortFilter {
   Protocol=$InputObject.Protocol;RemotePort=$InputObject.RemotePort}}
 }
 function Remove-NetFirewallRule($Name,$PolicyStore,$ErrorAction){$script:rules.Remove($Name)}
-$job=@{operation_id='11111111-1111-4111-8111-111111111111';action='quarantine'}
+$job=@{operation_id='11111111-1111-4111-8111-111111111111'
+ action='quarantine';expires_at=((Get-LabUnixTime)+300)}
 $config=@{}
 Assert-LabNativeTarget $config $job
 $original=Get-LabOriginalState $config $job
@@ -445,6 +451,135 @@ Invoke-LabUndo $config $journal
     assert result["remaining"] == ["Owner-HTTP", "Owner-SMB"]
     assert result["restored"] == 2
     assert result["outbound_allow"] == 3
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell native host required; OS mutation mocked")
+def test_quarantine_expired_between_batches_restores_original_state(tmp_path):
+    result = run_ps(
+        tmp_path,
+        r"""
+$script:rules=@{}
+$script:profiles=@{}
+foreach($name in @('Domain','Private','Public')){
+ $script:profiles[$name]=[PSCustomObject]@{
+  Name=$name;Enabled='True';DefaultInboundAction='Block';DefaultOutboundAction='Allow'
+  AllowLocalFirewallRules='True'
+ }
+}
+$script:clock=1000
+$script:disableCalls=0
+$script:batchSizes=@()
+$script:profileChanges=0
+function Get-LabUnixTime { return $script:clock }
+foreach($name in @(1..130 | ForEach-Object {'Owner-'+$_})){
+ $script:rules[$name]=[PSCustomObject]@{
+  Name=$name;Group='Owner';Enabled='True';Action='Allow';PolicyStoreSourceType='Local'
+ }
+}
+function Get-NetFirewallProfile($Name,$PolicyStore,$ErrorAction){
+ if($Name){return $script:profiles[$Name]};return $script:profiles.Values
+}
+function Get-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
+ if($Name){
+  foreach($n in @($Name)){
+   if($script:rules.ContainsKey($n)){ $script:rules[$n] }
+  }
+  return
+ }
+ return $script:rules.Values
+}
+function Disable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
+ $script:disableCalls++
+ $script:batchSizes+=@($Name).Count
+ foreach($n in @($Name)){ $script:rules[$n].Enabled='False' }
+ $script:clock=1300
+}
+function Enable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
+ foreach($n in @($Name)){ $script:rules[$n].Enabled='True' }
+}
+function Set-NetFirewallProfile($Profile,$Enabled,$DefaultInboundAction,
+ $DefaultOutboundAction,$PolicyStore,$ErrorAction){
+ $script:profileChanges++
+ foreach($name in $Profile){
+  $script:profiles[$name].Enabled=[string]$Enabled
+  $script:profiles[$name].DefaultInboundAction=[string]$DefaultInboundAction
+  $script:profiles[$name].DefaultOutboundAction=[string]$DefaultOutboundAction
+ }
+}
+function New-NetFirewallRule($Name,$DisplayName,$Group,$Direction,$Action,$RemoteAddress,
+ $Protocol,$RemotePort,$Profile,$Enabled,$PolicyStore,$ErrorAction){
+ $script:rules[$Name]=[PSCustomObject]@{
+  Name=$Name;Group=$Group;Direction=$Direction;Action=$Action;Address=$RemoteAddress
+  Enabled=$Enabled;PolicyStoreSourceType='Local';Protocol=$Protocol;RemotePort=$RemotePort
+ }
+}
+function Get-NetFirewallAddressFilter {
+ param([Parameter(ValueFromPipeline=$true)]$InputObject)
+ process{return [PSCustomObject]@{RemoteAddress=$InputObject.Address}}
+}
+function Get-NetFirewallPortFilter {
+ param([Parameter(ValueFromPipeline=$true)]$InputObject)
+ process{return [PSCustomObject]@{
+  Protocol=$InputObject.Protocol;RemotePort=$InputObject.RemotePort}}
+}
+function Remove-NetFirewallRule($Name,$PolicyStore,$ErrorAction){$script:rules.Remove($Name)}
+$job=@{operation_id='11111111-1111-4111-8111-111111111111'
+ action='quarantine';expires_at=((Get-LabUnixTime)+300)}
+$config=@{}
+Assert-LabNativeTarget $config $job
+$original=Get-LabOriginalState $config $job
+$journal=@{operation=$job;original=$original;management=@(
+ @{index=0;address='10.30.0.10';protocol='TCP';port=8443},
+ @{index=1;address='10.30.0.11';protocol='TCP';port=1514}
+)}
+$expired=$false
+try {
+ Invoke-LabMutation $config $journal
+} catch {
+ if($_.Exception.Message -notlike '*Lease expired during quarantine batching*'){
+  throw
+ }
+ $expired=$true
+}
+
+$disabledBeforeUndo=@(
+ $script:rules.Values | Where-Object {$_.Enabled -eq 'False'}
+).Count
+
+$applyProfileChanges=$script:profileChanges
+
+Invoke-LabUndo $config $journal
+
+@{
+ expired=$expired
+ disable_calls=$script:disableCalls
+ batch_sizes=@($script:batchSizes)
+ disabled_before_undo=$disabledBeforeUndo
+ apply_profile_changes=$applyProfileChanges
+ remaining=$script:rules.Count
+ restored=@(
+  $script:rules.Values | Where-Object {$_.Enabled -eq 'True'}
+ ).Count
+ outbound_allow=@(
+  $script:profiles.Values |
+   Where-Object {$_.DefaultOutboundAction -eq 'Allow'}
+ ).Count
+ management_remaining=@(
+  $script:rules.Values |
+   Where-Object {$_.Group -eq 'DATN Lab Response'}
+ ).Count
+}|ConvertTo-Json -Compress
+""",
+    )
+    assert result["expired"]
+    assert result["disable_calls"] == 1
+    assert result["batch_sizes"] == [64]
+    assert result["disabled_before_undo"] == 64
+    assert result["apply_profile_changes"] == 0
+    assert result["remaining"] == 130
+    assert result["restored"] == 130
+    assert result["outbound_allow"] == 3
+    assert result["management_remaining"] == 0
 
 
 @pytest.mark.skipif(not PS, reason="PowerShell native host required; OS mutation mocked")
