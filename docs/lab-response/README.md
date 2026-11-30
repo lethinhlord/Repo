@@ -4,14 +4,21 @@
 [Kiên - AutoResponse.txt](Ki%C3%AAn%20-%20AutoResponse.txt).
 Tài liệu bao gồm lấy code/model từ GitHub, cấu hình riêng tại lab, baseline native
 mới, Docker, Windows SYSTEM executor, Wazuh forwarder, n8n, kiểm chứng tác động
-và khôi phục TTL. Release nguồn là `lab-response-v1.0.1`; chỉ dùng sau khi tag
-đã được công bố và kiểm tra SHA của checkout.
+và khôi phục TTL. Tag dự kiến `lab-response-v1.0.2` gồm các sửa đổi đến
+`a64f42e` và bước duyệt Account theo bằng chứng. Chỉ dùng sau khi tag được
+công bố trên GitHub và SHA của checkout khớp với SHA công bố cho release.
+Nếu đã có bundle, làm phần 3B để giữ state, credential, journal và checkpoint.
 Nếu SOC-AI chưa có n8n, làm phần3A của hướng dẫn: cài ngay trên SOC-AI, lưu volume
 bền vững và dùng cùng bridge với model. Không cần tìm container có sẵn ở máy khác.
 
 Companion cung cấp `block_ip`, `disable_account` và `quarantine` trên đúng Windows
-đã enroll. C2 đủ điều kiện có thể tạo `AI_AUTO_LAB`; account cần phê duyệt theo incident
-và được ghi `HUMAN_APPROVED`; lệnh thử được ghi `FUNCTIONAL_TEST`. Mặc định SHADOW.
+đã enroll. C2 đủ điều kiện có thể tạo `AI_AUTO_LAB`. Với Account, operator dùng
+`review-account` để đối chiếu bằng chứng Windows Security, rồi `approve-account`
+để duyệt đúng SID và `evidence_sha256`. Một incident chỉ có thể tạo một operation
+`HUMAN_APPROVED`. Chỉ trường hợp Windows Security là nguồn duy nhất và risk dưới
+ngưỡng mới cần xác nhận thêm bằng `--accept-single-source-risk`. Các kiểm tra
+độ mới, chất lượng, model, phạm vi và TTL vẫn áp dụng. Lệnh thử chức năng mang
+nhãn `FUNCTIONAL_TEST`. Cài mới khởi động ở SHADOW.
 Không cần VM thứ năm, DC, huấn luyện lại hay thu lại 48 TRAIN.
 
 Model `development-20261127T154124Z` và bốn feature smoke rows có trong `assets/`.

@@ -263,7 +263,7 @@ def create_bundle(enrollment, output, root, *, certificates=True):
             "campaign_plan_path": "operator-logs/supplemental-plan.json",
         }
         write_json(output / "sources.yaml", sources)  # JSON is a strict YAML subset.
-        for folder in ("windows", "forwarder", "state", "context-captures"):
+        for folder in ("windows", "forwarder", "state", "sqlite-tmp", "context-captures"):
             (output / folder).mkdir(mode=0o700)
         write_json(
             output / "windows/endpoint.json",

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -741,10 +742,7 @@ def test_forwarder_bounded_batch_preserves_all_records(tmp_path):
     assert received == list(range(21))
     assert [m["eof"] for m in marks] == [False, False, True]
     assert all(m["healthy"] for m in marks)
-    assert all(
-        a["offset"] < b["offset"]
-        for a, b in zip(marks, marks[1:])
-    )
+    assert all(a["offset"] < b["offset"] for a, b in pairwise(marks))
     assert not instance.spool.exists()
     assert json.loads(instance.state.read_text())["offset"] == (
         archives.stat().st_size
@@ -845,12 +843,13 @@ def test_v5_targeted_recheck_keeps_cursors_and_detects_late_input(enrolled_live)
     transport_mark(adapter, start, current[0])
     record = adapter.finalize(max_windows=1, max_returns=64)[0]
     key = record["incident"]["incident_id"]
+    cursor_query = "SELECT key,value FROM metadata WHERE key LIKE '%cursor'"
     with adapter.connection() as db:
-        cursors = dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall())
+        cursors = dict(db.execute(cursor_query))
     checked, reason = adapter.dispatch_snapshot(key, start + 660)
     assert reason is None and checked == record
     with adapter.connection() as db:
-        assert dict(db.execute("SELECT key,value FROM metadata WHERE key LIKE '%cursor'").fetchall()) == cursors
+        assert dict(db.execute(cursor_query)) == cursors
     current[0] = start + 665
     adapter.ingest({
         "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
@@ -880,7 +879,9 @@ def test_v5_pending_raw_blocks_bounded_closure(enrolled_live, monkeypatch):
 
 
 
-def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatch(enrolled_live, live):
+def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatch(
+    enrolled_live, live
+):
     adapter, current, start = enrolled_live
     current[0] = start + 661
     transport_mark(adapter, start, current[0])
@@ -892,15 +893,18 @@ def test_v6_recent_acknowledged_eof_survives_backlog_without_authorizing_dispatc
     assert result["transport_proof"]["eof"] is True
     assert result["transport_proof"]["observed_at"] == start + 661
     assert restarted.status()["transport"]["latest"]["eof"] is False
-    assert restarted.dispatch_snapshot(result["incident"]["incident_id"], start + 660) == (
+    incident_id = result["incident"]["incident_id"]
+    assert restarted.dispatch_snapshot(incident_id, start + 660) == (
         None, "live:dispatch_proof_unavailable"
     )
     current[0] = start + 666
     transport_mark(restarted, start, current[0])
-    assert restarted.dispatch_snapshot(result["incident"]["incident_id"], start + 660) == (result, None)
+    assert restarted.dispatch_snapshot(incident_id, start + 660) == (result, None)
 
 
-@pytest.mark.parametrize("failure", ["stale", "before_close", "gap", "foreign_stream", "late_bucket_input"])
+@pytest.mark.parametrize(
+    "failure", ["stale", "before_close", "gap", "foreign_stream", "late_bucket_input"]
+)
 def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
     adapter, current, start = enrolled_live
     current[0] = start + (659 if failure == "before_close" else 661)
@@ -909,7 +913,9 @@ def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
         current[0] = start + 662
         adapter.ingest({
             "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
-            "records": [{"offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}],
+            "records": [
+                {"offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}
+            ],
         })
     if failure == "gap":
         current[0] = start + 662
@@ -927,7 +933,9 @@ def test_v6_cached_eof_cannot_hide_unproven_closure(enrolled_live, failure):
     current[0] = start + 691
     records = adapter.finalize()
     assert records and all(r["quality_status"] == "PARTIAL" for r in records)
-    assert all("live:transport_watermark_unproven" in r["incident"]["review_reasons"] for r in records)
+    assert all(
+        "live:transport_watermark_unproven" in r["incident"]["review_reasons"] for r in records
+    )
 
 
 def test_v6_forwarder_optional_sample_never_fabricates_eof(tmp_path):

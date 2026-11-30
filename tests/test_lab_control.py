@@ -302,21 +302,221 @@ def test_internal_network_listener_cannot_use_operator_or_executor_keys(tmp_path
         thread.join(5)
 
 
-def test_account_approval_binds_proven_native_sid_and_never_claims_auto(tmp_path):
+ACCOUNT_SID = "S-1-5-21-1-2-3-1001"
+OTHER_SID = "S-1-5-21-1-2-3-1002"
+
+
+@pytest.fixture
+def account(tmp_path):
     c = engine(tmp_path)
     enroll(c)
-    row = incident()
-    row["incident"].update(family_hint="account")
-    row["observed_sources"] = ["windows_security"]
-    row["account_target_sids"] = ["S-1-5-21-1-2-3-1001"]
-    c.accept_incident(row)
-    c.tick("exec")
-    with pytest.raises(ValueError, match="SID"):
-        c.approve_account(dict(incident_id="i-1", target="S-1-5-21-1-2-3-1002"))
-    job = c.approve_account(dict(incident_id="i-1", target="S-1-5-21-1-2-3-1001"))
+    now = time.time()
+    c.live = DispatchLiveStub(dict(
+        incident=dict(
+            incident_id="i-account", asset_id="WIN11-TARGET", family_hint="account",
+            feature_schema_version="features-v5-http-v1", features={},
+            observation_quality="COMPLETE", context_status="AVAILABLE", review_reasons=[],
+            start_time=now - 300, end_time=now, base_severity=5, raw_refs=["wazuh-alert:1"],
+        ),
+        observed_sources=["windows_security"], account_target_sids=[ACCOUNT_SID],
+        quality_status="COMPLETE", snapshot_revision="account-revision-1",
+        finalized_at=now, live_transport="FRESH_NATIVE_ARCHIVES",
+    ))
+    return c
+
+
+def account_review(control):
+    assert control.tick("n8n-account")["jobs_created"] == 0
+    return control.review_account({"incident_id": "i-account"})
+
+
+def approval_request(review):
+    return dict(
+        incident_id=review["incident_id"], target=ACCOUNT_SID,
+        evidence_sha256=review["evidence_sha256"], accept_single_source_risk=True,
+    )
+
+
+@pytest.mark.parametrize("armed", [False, True], ids=["shadow", "armed"])
+def test_account_approval_binds_review_and_never_claims_auto(account, armed):
+    if armed:
+        account.arm()
+    review = account_review(account)
+    assert review["n8n_execution_id"] == "n8n-account"
+    assert review["account_target_sids"] == [ACCOUNT_SID]
+    assert review["observed_sources"] == ["windows_security"]
+    assert review["probability_malicious"] == 0.99 and review["development_prediction"] == 1
+    assert review["base_severity"] == 5
+    assert review["risk"] == pytest.approx(0.4 * 0.99 + 0.1 + 0.075 + 0.1 * 5 / 15)
+    assert review["risk"] < account.config["risk_floor"]
+    assert set(review["reasons"]) >= {
+        "account_requires_operator_approval", "risk_below_lab_floor",
+        "fewer_than_two_observed_sources",
+    }
+    assert review["approval_blockers"] == [] and review["requires_risk_acceptance"] is True
+    assert account.state()["jobs"] == [] and enroll(account)["jobs"] == []
+    body = approval_request(review)
+    job = account.approve_account(body)
     assert job["authority"] == "HUMAN_APPROVED"
-    assert job["automation_eligible"] is False
-    assert c.approve_account(dict(incident_id="i-1", target="S-1-5-21-1-2-3-1001")) == job
+    assert job["automation_eligible"] is False and job["deployment_eligible"] is False
+    assert (job["incident_id"], job["action"], job["target"]) == (
+        "i-account", "disable_account", ACCOUNT_SID,
+    )
+    assert job["approval"]["evidence_sha256"] == review["evidence_sha256"]
+    assert job["approval"]["accepted_single_source_risk"] is True
+    first, = enroll(account)["jobs"]
+    assert first["operation_id"] == job["operation_id"] and first["target"] == ACCOUNT_SID
+    assert account.approve_account(body) == job
+    assert enroll(account)["jobs"] == [first]
+    assert len(account.state()["jobs"]) == 1
+
+
+def test_account_requires_completed_tick_even_with_exact_digest(account):
+    record = account.live.record
+    account.accept_incident(record)
+    digest = importlib.import_module("lab_runtime.service").digest(record)
+    with pytest.raises(ValueError):
+        account.review_account(dict(incident_id="i-account"))
+    with pytest.raises(ValueError):
+        account.approve_account(dict(
+            incident_id="i-account", target=ACCOUNT_SID,
+            evidence_sha256=digest, accept_single_source_risk=True,
+        ))
+    assert account.state()["jobs"] == []
+
+
+@pytest.mark.parametrize(
+    "consent", [None, False, "true", 1], ids=["omitted", "false", "text", "int"]
+)
+def test_account_shortfall_requires_explicit_boolean_consent(account, consent):
+    body = approval_request(account_review(account))
+    if consent is None:
+        del body["accept_single_source_risk"]
+    else:
+        body["accept_single_source_risk"] = consent
+    with pytest.raises(ValueError):
+        account.approve_account(body)
+    assert account.state()["jobs"] == []
+
+
+@pytest.mark.parametrize("change", [
+    "benign_prediction", "low_probability", "out_of_distribution", "partial", "missing_context",
+    "review_reason", "missing_provenance", "wrong_source", "unrecognized_extra_source",
+    "two_sources_below_floor", "no_native_sid", "unenrolled_sid", "no_executor", "stale_incident",
+])
+def test_account_consent_cannot_waive_other_prerequisites(account, change):
+    record = account.live.record
+    row = record["incident"]
+    if change in {"benign_prediction", "low_probability", "out_of_distribution"}:
+        account.predictor = lambda data: dict(
+            probability_malicious=0.89 if change == "low_probability" else 0.99,
+            development_prediction=int(change != "benign_prediction"),
+            out_of_distribution_features=["unexpected"] if change == "out_of_distribution" else [],
+        )
+    elif change == "partial":
+        row["observation_quality"] = "PARTIAL"
+    elif change == "missing_context":
+        row["context_status"] = "UNAVAILABLE"
+    elif change == "review_reason":
+        row["review_reasons"] = ["live:unproven_native_source"]
+    elif change == "missing_provenance":
+        record["observed_sources"] = []
+    elif change == "wrong_source":
+        record["observed_sources"] = ["sysmon", "suricata"]
+    elif change == "unrecognized_extra_source":
+        record["observed_sources"].append("wazuh")
+    elif change == "two_sources_below_floor":
+        record["observed_sources"].append("sysmon")
+        account.config["risk_floor"] = 0.75
+    elif change == "no_native_sid":
+        record["account_target_sids"] = []
+    elif change == "unenrolled_sid":
+        record["account_target_sids"] = [OTHER_SID]
+    elif change == "no_executor":
+        with account.db:
+            account.db.execute("DELETE FROM heartbeats")
+    elif change == "stale_incident":
+        row["start_time"] -= 601
+        row["end_time"] -= 601
+    body = approval_request(account_review(account))
+    if change == "unenrolled_sid":
+        body["target"] = OTHER_SID
+    with pytest.raises(ValueError):
+        account.approve_account(body)
+    assert account.state()["jobs"] == []
+
+
+def test_account_approval_binds_incident_digest_and_sid_on_every_request(account):
+    account.live.record["account_target_sids"].append(OTHER_SID)
+    account.policies["win11"]["allowed_account_sids"].append(OTHER_SID)
+    body = approval_request(account_review(account))
+    with pytest.raises(ValueError):
+        account.approve_account({**body, "evidence_sha256": "0" * 64})
+    with pytest.raises(ValueError):
+        account.approve_account({k: v for k, v in body.items() if k != "evidence_sha256"})
+    with pytest.raises(ValueError):
+        account.approve_account({**body, "incident_id": "other"})
+    assert account.state()["jobs"] == []
+    job = account.approve_account(body)
+    with pytest.raises(ValueError):
+        account.approve_account({**body, "target": OTHER_SID})
+    assert [j["operation_id"] for j in account.state()["jobs"]] == [job["operation_id"]]
+
+
+@pytest.mark.parametrize("stage", ["approval", "first_delivery", "redelivery"])
+@pytest.mark.parametrize("change", ["revision", "transport", "late_input"])
+def test_account_rechecks_live_snapshot_before_each_dispatch(account, stage, change):
+    body = approval_request(account_review(account))
+    if stage != "approval":
+        job = account.approve_account(body)
+        if stage == "redelivery":
+            assert enroll(account)["jobs"][0]["operation_id"] == job["operation_id"]
+    if change == "revision":
+        account.live.record["snapshot_revision"] = "account-revision-2"
+    else:
+        account.live.reason = (
+            "live:dispatch_proof_unavailable"
+            if change == "transport"
+            else "live:late_input_since_arm"
+        )
+    if stage == "approval":
+        with pytest.raises(ValueError):
+            account.approve_account(body)
+        assert account.state()["jobs"] == []
+    else:
+        assert enroll(account)["jobs"] == []
+        if change == "transport":
+            account.live.reason = None
+            assert enroll(account)["jobs"][0]["operation_id"] == job["operation_id"]
+
+
+def test_account_legacy_approval_without_bound_evidence_cannot_deliver(account):
+    # This constructs the persisted job format from the previous release.
+    account.tick("legacy-workflow")
+    with account.db:
+        account._new_job("win11", "disable_account", ACCOUNT_SID, "HUMAN_APPROVED",
+                         incident_id="i-account")
+    assert enroll(account)["jobs"] == []
+
+
+def test_c2_cannot_use_account_single_source_consent(account):
+    account.arm()
+    row = incident()
+    row["incident"].update(incident_id="i-c2", start_time=time.time(), base_severity=5)
+    row.update(quality_status="COMPLETE", observed_sources=["windows_security"])
+    account.live.record = row
+    assert account.tick("n8n-c2")["jobs_created"] == 0
+    decision, = account.state()["decisions"]
+    assert decision["reasons"] == ["fewer_than_two_observed_sources", "risk_below_lab_floor"]
+    with pytest.raises(ValueError):
+        account.review_account({"incident_id": "i-c2"})
+    with pytest.raises(ValueError):
+        account.approve_account(dict(
+            incident_id="i-c2", target=ACCOUNT_SID,
+            evidence_sha256=importlib.import_module("lab_runtime.service").digest(row),
+            accept_single_source_risk=True,
+        ))
+    assert enroll(account)["jobs"] == []
 
 
 def test_failed_receipt_cannot_erase_prior_applied_obligation(tmp_path):

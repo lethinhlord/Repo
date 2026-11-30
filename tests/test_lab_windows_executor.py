@@ -353,11 +353,9 @@ identity_rejected=$identityRejected}|ConvertTo-Json -Compress
     assert result["identity_rejected"]
 
 
-@pytest.mark.skipif(not PS, reason="PowerShell native host required; OS mutation mocked")
-def test_quarantine_keeps_only_management_then_restores_profiles_and_original_rules(tmp_path):
-    result = run_ps(
-        tmp_path,
-        r"""
+QUARANTINE_PROVIDERS = r"""
+$script:now=1700000000
+function Get-LabUnixTime {return $script:now}
 $script:rules=@{}
 $script:profiles=@{}
 foreach($name in @('Domain','Private','Public')){
@@ -374,15 +372,22 @@ foreach($name in @('Owner-HTTP','Owner-SMB')){
 function Get-NetFirewallProfile($Name,$PolicyStore,$ErrorAction){
  if($Name){return $script:profiles[$Name]};return $script:profiles.Values
 }
-function Get-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- if($Name){if($script:rules.ContainsKey($Name)){return $script:rules[$Name]};return}
- return $script:rules.Values
+function Get-NetFirewallRule([string[]]$Name,$PolicyStore,$ErrorAction){
+ if(-not $Name){return $script:rules.Values}
+ foreach($key in $Name){
+  if($script:rules.ContainsKey($key)){$script:rules[$key]}
+  elseif($ErrorAction -eq 'Stop'){throw "Unknown rule: $key"}
+ }
 }
-function Disable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- $script:rules[$Name].Enabled='False'
+$script:disableBatches=@()
+$script:expireAfterBatch=$false
+function Disable-NetFirewallRule([string[]]$Name,$PolicyStore,$ErrorAction){
+ $script:disableBatches += $Name.Count
+ foreach($key in $Name){$script:rules[$key].Enabled='False'}
+ if($script:expireAfterBatch){$script:now=$job.expires_at}
 }
-function Enable-NetFirewallRule($Name,$PolicyStore,$ErrorAction){
- $script:rules[$Name].Enabled='True'
+function Enable-NetFirewallRule([string[]]$Name,$PolicyStore,$ErrorAction){
+ foreach($key in $Name){$script:rules[$key].Enabled='True'}
 }
 function Set-NetFirewallProfile($Profile,$Enabled,$DefaultInboundAction,
  $DefaultOutboundAction,$PolicyStore,$ErrorAction){
@@ -409,7 +414,17 @@ function Get-NetFirewallPortFilter {
   Protocol=$InputObject.Protocol;RemotePort=$InputObject.RemotePort}}
 }
 function Remove-NetFirewallRule($Name,$PolicyStore,$ErrorAction){$script:rules.Remove($Name)}
-$job=@{operation_id='11111111-1111-4111-8111-111111111111';action='quarantine'}
+"""
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell native host required; OS mutation mocked")
+def test_quarantine_keeps_only_management_then_restores_profiles_and_original_rules(tmp_path):
+    result = run_ps(
+        tmp_path,
+        QUARANTINE_PROVIDERS
+        + r"""
+$job=@{operation_id='11111111-1111-4111-8111-111111111111';action='quarantine'
+ expires_at=((Get-LabUnixTime)+300)}
 $config=@{}
 Assert-LabNativeTarget $config $job
 $original=Get-LabOriginalState $config $job
@@ -444,6 +459,53 @@ Invoke-LabUndo $config $journal
     assert result["port_rejected"] and result["direction_rejected"]
     assert result["remaining"] == ["Owner-HTTP", "Owner-SMB"]
     assert result["restored"] == 2
+    assert result["outbound_allow"] == 3
+
+
+@pytest.mark.skipif(not PS, reason="PowerShell native host required; OS mutation mocked")
+@pytest.mark.parametrize("rule_count", [64, 65])
+def test_quarantine_rolls_back_when_lease_expires_after_first_batch(tmp_path, rule_count):
+    result = run_ps(
+        tmp_path,
+        QUARANTINE_PROVIDERS
+        + f"\n$ruleCount={rule_count}\n"
+        + r"""
+for($i=$script:rules.Count; $i -lt $ruleCount; $i++){
+ $name="Owner-$i"
+ $script:rules[$name]=[PSCustomObject]@{
+  Name=$name;Group='Owner';Enabled='True';Action='Allow';PolicyStoreSourceType='Local'
+ }
+}
+$before=@($script:rules.Keys|Sort-Object)
+$script:expireAfterBatch=$true
+$script:armed=$null
+$script:removed=$null
+function Register-LabRollback($Root,$Journal){$script:armed=$Journal.operation.expires_at}
+function Remove-LabRollbackTask($OperationId){$script:removed=$OperationId}
+$config=@{policy=@{
+ endpoint_id='win11';hostname=$env:COMPUTERNAME;ttl_seconds=300;enabled_actions=@('quarantine')
+ allowed_ips=@();protected_ips=@('10.30.0.10');allowed_account_sids=@();protected_account_sids=@()
+ management=@(@{address='10.30.0.10';protocol='TCP';port=8443})
+}}
+$config.policy_sha256=Get-LabPolicyHash $config.policy
+$job=@{operation_id='11111111-1111-4111-8111-111111111111';action='quarantine'
+ endpoint_id='win11';target='win11';created_at=$script:now;expires_at=($script:now+300)
+ policy_sha256=$config.policy_sha256}
+$journal=Invoke-LabJob $PSScriptRoot $config $job
+$persisted=Read-LabJson (Join-Path $PSScriptRoot ('operations\'+$job.operation_id+'.json'))
+@{phase=$journal.phase;persisted_phase=$persisted.phase;batches=$script:disableBatches
+ deadline_reached=($script:armed -eq $script:now -and $script:now -eq $job.expires_at)
+ task_removed=($script:removed -ceq $job.operation_id)
+ original_rules_only=(@(Compare-Object $before @($script:rules.Keys|Sort-Object)).Count -eq 0)
+ enabled=@($script:rules.Values|Where-Object {$_.Enabled -eq 'True'}).Count
+ outbound_allow=@($script:profiles.Values|Where-Object {$_.DefaultOutboundAction -eq 'Allow'}).Count
+}|ConvertTo-Json -Compress
+""",
+    )
+    assert result["phase"] == result["persisted_phase"] == "ROLLED_BACK"
+    assert result["batches"] == [64]
+    assert result["deadline_reached"] and result["task_removed"]
+    assert result["original_rules_only"] and result["enabled"] == rule_count
     assert result["outbound_allow"] == 3
 
 

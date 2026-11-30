@@ -1,5 +1,5 @@
 KIÊN - TRIỂN KHAI VÀ NGHIỆM THU AUTO RESPONSE TRÊN LAB 4 VM
-Nguồn phát hành: lab-response-v1.0.1 | cập nhật 29/11/2026
+Tag dự kiến: lab-response-v1.0.2 | cập nhật 30/11/2026
 
 1. KẾT QUẢ BÀN GIAO VÀ GIỚI HẠN
 
@@ -27,7 +27,8 @@ rows chỉ kiểm load/inference; không đưa chúng vào kênh live dispatch.
 
 Phân biệt authority trong bằng chứng (AI_AUTO_LAB là AUTO trong phạm vi lab):
 - AI_AUTO_LAB: chỉ C2, incident native mới đủ điều kiện và mode LAB_AUTHORIZED.
-- HUMAN_APPROVED: incident account thật có SID native, operator duyệt cụ thể.
+- HUMAN_APPROVED: operator duyệt một incident Account, một SID native đã enroll
+  và đúng SHA-256 của bản bằng chứng đã đọc. Xem phần 11.
 - FUNCTIONAL_TEST: operator thử block_ip/disable_account/quarantine; không tính
   là model tự phát hiện và phản ứng.
 Quarantine là phép thử chức năng thủ công trong bản này. API200, n8n xanh, task
@@ -124,13 +125,15 @@ thể đi vòng rule UFW; bind IP private không tự thay kiểm soát đườn
 
 3. LẤY ĐÚNG SOURCE TỪ GITHUB
 
-Chỉ thực hiện sau khi tag lab-response-v1.0.1 đã công bố. Nếu thiếu tag, dừng và
-báo người bàn giao; không tự chuyển main/tag collector. Tạo checkout riêng ở vị
-trí chưa tồn tại, không git reset/pull trong collector cũ:
+Tag dự kiến gồm các sửa đổi vận chuyển native, SQLite và executor đến commit
+a64f42e, cùng thay đổi duyệt Account theo bằng chứng ở phần 11. a64f42e chỉ là
+mốc của phần sửa trước đó. Lấy SHA đầy đủ của release từ người phát hành và chỉ
+triển khai khi tag đã có trên GitHub. Tạo checkout riêng ở vị trí chưa tồn tại:
 
   umask 022
-  export LAB_TAG='lab-response-v1.0.1'
-  export LAB_CODE="$HOME/datn-lab-response-v1.0.1"
+  export LAB_TAG='lab-response-v1.0.2'
+  export LAB_CODE="$HOME/datn-lab-response-v1.0.2"
+  git ls-remote --exit-code --refs https://github.com/lethinhlord/Repo.git "refs/tags/$LAB_TAG" || { echo 'Chưa xác minh được tag trên GitHub'; exit 1; }
   test ! -e "$LAB_CODE" || { echo 'Checkout đã có; chọn thư mục mới'; exit 1; }
   git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE"
   cd "$LAB_CODE"
@@ -145,18 +148,18 @@ khác/bỏ kiểm SHA. Umask022 để code đọc được bởi UID runtime; bo
 private bundle bằng umask077. Code là public, enrollment là private.
 
 Trên Windows dùng Git clone cùng tag vào thư mục mới. Chưa có Git thì tải source
-ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.1.zip
+ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.2.zip
 và giải nén; không tải từng script từ main. Nếu có Git, PowerShell có thể clone:
 
-  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.1'
+  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.2'
   if (Test-Path -LiteralPath $WinSource) { throw 'Source đã tồn tại; chọn directory mới' }
-  git clone --branch lab-response-v1.0.1 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
+  git clone --branch lab-response-v1.0.2 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
   if ($LASTEXITCODE -ne 0) { throw 'Clone không thành công; không dùng source khác' }
   git -C $WinSource rev-parse HEAD
 
 Mở Windows PowerShell5.1 elevated64-bit, đặt đúng đường dẫn nguồn đã lấy:
 
-  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.1 trên Windows'
+  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.2 trên Windows'
   $Inventory = Join-Path $env:USERPROFILE ('Desktop\datn-endpoint-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
   & (Join-Path $Repo 'docs\lab-response\Get-EndpointInfo.ps1') -OutputPath $Inventory
   Get-Content -LiteralPath $Inventory
@@ -265,14 +268,96 @@ trong compose.env; n8n và model phải cùng network để tên lab-autorespons
 giải tới container. Không cần mở8080 trên host. Nếu model vẫn chưa khởi động,
 chưa gọi được lab-autoresponse:8080 là bình thường; kiểm kết nối sau phần7/9.
 
-Nếu đã chạy source1.0.0 và Docker smoke trước đây: chỉ cập nhật source SOC-AI
-lên1.0.1 (checkout mới phần3), làm phần3A, rồi tiếp tục phần4. Script/model/
-Windows executor không đổi trong patch này; không cần thu data/train/pilot lại.
-Windows/Kali đã clone1.0.0 có thể giữ nguyên vì byte script không đổi; lần cài
-mới dùng1.0.1 cho đồng nhất. Không chuyển tag của collector đang thu dữ liệu.
-
 Nguồn cấu hình đối chiếu: https://docs.n8n.io/hosting/installation/server-setups/docker-compose/
 và https://docs.n8n.io/hosting/configuration/configuration-examples/encryption-key/.
+
+3B. NÂNG CẤP KHI ĐÃ CÓ PRIVATE BUNDLE
+
+Cài mới thì sang phần 4. Nếu đã có bundle, dùng đúng LAB_ROOT, project Compose
+và network cũ. Nếu đã chạy mã tại a64f42e, forwarder và executor có thể đã đúng
+phiên bản. Kiểm tra file đang chạy như bên dưới để chỉ cập nhật phần cần thiết.
+
+Trên SOC, cd vào checkout mới đã xác minh ở phần 3, dùng user sở hữu bundle:
+
+  cd "$LAB_CODE"
+  read -r -p 'Đường dẫn tuyệt đối đến LAB_ROOT đang dùng: ' LAB_ROOT
+  export LAB_ROOT
+  test -f "$LAB_ROOT/compose.env" && test -d "$LAB_ROOT/state" || { echo 'Kiểm tra lại private root'; exit 1; }
+
+Nếu companion đang chạy, tạm ngừng lịch workflow phản ứng ở n8n. Trên SOC:
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" disarm
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" state
+
+Xác nhận SHADOW, ngừng gửi lệnh mới nhưng giữ worker, watchdog và controller chạy
+đến khi mọi job đã kết thúc. Với từng job đã tác động, kiểm receipt ROLLED_BACK,
+journal và probe AFTER tại endpoint. Job chưa giao phải đã hủy/hết hạn, job từ
+chối phải đã xác nhận NO_MUTATION. Nếu còn lease, trạng thái UNKNOWN, FAILED
+hoặc ROLLBACK_FAILED, xử lý và kiểm chứng tại console trước khi nâng cấp.
+Sau đó dừng riêng companion để sao lưu toàn bộ state SQLite, gồm cả WAL nếu có:
+
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response -f docs/lab-response/deploy/compose.yaml stop lab-autoresponse
+
+Bundle mới chỉ PREPARED, chưa từng chạy controller/executor thì bắt đầu từ đây.
+Nếu service từng chạy nhưng đang lỗi/dừng, đối chiếu journal/receipt và phục hồi
+mọi lease tại endpoint trước. Khi service đã dừng:
+
+  umask 077
+  LAB_BACKUP="$(mktemp -d "$HOME/datn-response-upgrade.XXXXXXXX")"
+  cp -a -- "$LAB_ROOT/state" "$LAB_ROOT/compose.env" "$LAB_BACKUP/"
+  printf 'CODE_ROOT="%s"\n' "$LAB_CODE"
+  nano "$LAB_ROOT/compose.env"
+
+Chỉ sửa dòng CODE_ROOT thành đường dẫn checkout mới vừa in. Giữ nguyên LAB_ROOT,
+LAB_UID/GID, IP, network, service.json, policy, token, CA, baseline và capture
+đã review. Phần 7 kiểm build context và sqlite-tmp. Không bootstrap lại,
+không xóa DB hoặc volume n8n. Model không đổi. Nếu chưa có baseline, làm phần
+5–6; nếu baseline hết hạn, xử lý theo phần 6 trước khi xét incident.
+
+Với máy đã cài từ v1.0.1, kiểm hai bản code cài ngoài container dưới đây. Khi
+file đã trùng tag mới, giữ dịch vụ/task hiện tại. Chỉ thay file khác hash khi
+đã xác định đó là bản release cũ và các lease đã kết thúc:
+
+- Wazuh manager: ở checkout tag mới, so sánh file cài với file nguồn:
+    cmp /opt/datn-lab-forwarder/lab_runtime/forwarder.py docs/lab-response/lab_runtime/forwarder.py
+  Nếu cần cập nhật, dừng riêng datn-lab-forwarder.service, dùng lệnh sau rồi
+  chạy lại cmp. Giữ /etc/datn-lab-forwarder và /var/lib/datn-lab-forwarder
+  nguyên vẹn, gồm cả checkpoint, pending batch và marker review.
+    sudo systemctl stop datn-lab-forwarder.service
+    sudo install -o root -g root -m 0644 docs/lab-response/lab_runtime/forwarder.py /opt/datn-lab-forwarder/lab_runtime/forwarder.py
+  Sau khi companion chạy lại ở phần 7, start service và kiểm journal có
+  TRANSPORT_ACKNOWLEDGED mới. Chờ bucket mới đầy đủ sau gián đoạn.
+
+- Windows console, PowerShell 64-bit elevated: đối chiếu SHA-256 của
+  Executor.Common.ps1 tại root ProgramData ghi trong task và bản ở
+  docs\lab-response\windows của tag mới. Nếu cần cập nhật, chỉ dừng task
+  DATN-LabResponse-Executor. Giữ watchdog, rollback tasks, endpoint.json,
+  thư mục operations và ACL. Ví dụ dưới đây dùng root mặc định, chỉ chạy
+  sau khi đối chiếu đúng đường dẫn root trong task và nguồn tag đã kiểm:
+
+    $ErrorActionPreference = 'Stop'
+    $Root = Join-Path $env:ProgramData 'DATN-LabResponse'
+    $Installed = Join-Path $Root 'Executor.Common.ps1'
+    $Source = Join-Path $Repo 'docs\lab-response\windows\Executor.Common.ps1'
+    $Suffix = [guid]::NewGuid().ToString('N')
+    $Stage = Join-Path $Root ("Executor.Common.$Suffix.tmp")
+    $Backup = Join-Path $Root ("Executor.Common.$Suffix.bak")
+    Stop-ScheduledTask -TaskName 'DATN-LabResponse-Executor'
+    Copy-Item -LiteralPath $Source -Destination $Stage
+    if ((Get-FileHash $Stage).Hash -ne (Get-FileHash $Source).Hash) { throw 'Sai SHA file tạm' }
+    [IO.File]::Replace($Stage, $Installed, $Backup)
+    if ((Get-FileHash $Installed).Hash -ne (Get-FileHash $Source).Hash) { throw 'Sai SHA executor' }
+    Start-ScheduledTask -TaskName 'DATN-LabResponse-SystemCanary'
+
+  Kiểm system-canary.json có observed_at mới, principal_sid S-1-5-18,
+  policy_sha256 đúng và script_sha256 khớp bộ script hiện tại. Sau đó chạy
+  Start-ScheduledTask -TaskName 'DATN-LabResponse-Executor'. Dùng quy trình
+  ký/duyệt script hiện có của lab. Không chạy lại installer trên root đã enroll.
+
+Trở lại SOC. Với baseline còn hiệu lực, làm phần 7 rồi kiểm ready/state, SHA
+policy và heartbeat mới ở phần 8. Đối chiếu các operation_id, receipt cũ và
+workflow/credential n8n với hồ sơ trước nâng cấp. Nếu chưa cài một thành phần,
+dùng phần 8–9 cho đúng thành phần đó. Chỉ bật lịch lại sau các kiểm tra trên.
 
 4. SINH ENROLLMENT RIÊNG TRÊN SOC
 

@@ -382,7 +382,10 @@ class LiveAdapter:
 
     def _recover_pending(self, *, limit=None):
         with self.connection() as db:
-            query = "SELECT * FROM raw_events WHERE status='PENDING' ORDER BY received_at,occurrence"
+            query = (
+                "SELECT * FROM raw_events WHERE status='PENDING' "
+                "ORDER BY received_at,occurrence"
+            )
             pending = db.execute(
                 query + " LIMIT ?" if limit is not None else query,
                 (limit,) if limit is not None else (),
@@ -425,9 +428,13 @@ class LiveAdapter:
         absence of a row after the cursor causes a wrap to the beginning.
         A targeted recheck never advances pagination cursors.
         """
-        if max_windows is not None and (type(max_windows) is not int or not 1 <= max_windows <= 256):
+        if max_windows is not None and (
+            type(max_windows) is not int or not 1 <= max_windows <= 256
+        ):
             raise ValueError("max_windows must be 1..256")
-        if max_returns is not None and (type(max_returns) is not int or not 1 <= max_returns <= 256):
+        if max_returns is not None and (
+            type(max_returns) is not int or not 1 <= max_returns <= 256
+        ):
             raise ValueError("max_returns must be 1..256")
         if (max_windows is None) != (max_returns is None):
             raise ValueError("both pagination limits must be provided together")
@@ -710,7 +717,9 @@ class LiveAdapter:
                     return None, "live:dispatch_pending_raw"
             t = self._transport_status()
             mark = t["latest"] or {}
-            if not (self.baseline_verified and t["fresh"] and mark.get("healthy") and mark.get("eof")):
+            if not (
+                self.baseline_verified and t["fresh"] and mark.get("healthy") and mark.get("eof")
+            ):
                 return None, "live:dispatch_proof_unavailable"
             rows = self.finalize(incident_id=incident_id)
             if len(rows) != 1 or rows[0]["incident"]["incident_id"] != incident_id:
