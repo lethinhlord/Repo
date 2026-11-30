@@ -19,3 +19,13 @@ Code/model/workflow lấy từ tag GitHub `lab-response-v1.0.1` sau khi được
 Bundle Windows/forwarder là cấu hình riêng sinh tại lab và chuyển qua kênh xác thực;
 không cần tải code offline từ máy người phát triển. Không đưa private bundle,
 CA signing key hoặc raw evidence lên GitHub. Không thay stack API/n8n đang chạy.
+
+### SQLite temporary storage
+
+Before starting the Compose service, create a private writable
+temporary directory under the lab root:
+
+    install -d -m 0700 "$LAB_ROOT/sqlite-tmp"
+
+The directory must be owned by the configured lab service UID/GID.
+Compose mounts it at /sqlite-tmp and sets SQLITE_TMPDIR accordingly.
