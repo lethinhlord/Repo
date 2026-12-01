@@ -1162,6 +1162,267 @@ def test_v6_finalize_does_not_start_anchor_after_budget(
         ).fetchone()[0] == 1
 
 
+def test_feature_admission_preserves_noise_bytes_without_scheduling(enrolled_live, monkeypatch):
+    adapter, _, _ = enrolled_live
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unrelated host noise entered feature aggregation")
+
+    monkeypatch.setattr(adapter.features, "ingest", forbidden)
+    records = [{
+        "offset": 1000 + index,
+        "raw": {
+            "timestamp": "2026-11-28T00:05:20Z",
+            "agent": {"name": "NET-SENSOR", "id": "002"},
+            "decoder": {"name": "sca" if index % 2 else "ossec"},
+            "full_log": "kiểm tra df -P / — journald",
+        },
+    } for index in range(128)]
+    result = adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc", "records": records,
+    })
+    assert result == {"accepted": 0, "duplicates": 0, "quarantined": 0, "ignored": 128}
+    with adapter.connection() as db:
+        rows = db.execute("SELECT * FROM raw_events WHERE status='IGNORED'").fetchall()
+    assert len(rows) == 128
+    expected = {row["offset"]: row["raw"] for row in records}
+    for row in rows:
+        assert json.loads(row["raw_json"]) == expected[int(row["occurrence"].rsplit(":", 1)[1])]
+        assert hashlib.sha256(row["raw_json"].encode()).hexdigest() == row["digest"]
+        assert row["incident_id"] is None
+        assert row["scope_reason"] == "live:outside_feature_profile"
+    assert adapter.status()["review_records"] == 0
+
+
+@pytest.mark.parametrize("agent", [None, {}, {"name": []}, {"name": 1}])
+def test_feature_admission_does_not_ignore_missing_agent_proof(enrolled_live, agent):
+    adapter, _, _ = enrolled_live
+    raw = raw_event("2026-11-28T00:05:20Z")
+    raw["agent"] = agent
+    result = adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{"offset": 1000, "raw": raw}],
+    })
+    assert result["quarantined"] == 1
+    assert result["ignored"] == 0
+
+
+@pytest.mark.parametrize("event_type", ["alert", "flow", "dns", "http", "tls"])
+def test_feature_admission_keeps_every_supported_eve_type(live, event_type):
+    assert live.LiveAdapter._feature_input({"data": {"event_type": event_type}})
+
+
+@pytest.mark.parametrize("event_id", ["1", "3", "5", "22", "4624", "4625", "", "bad-id"])
+def test_feature_admission_keeps_uncertain_native_inputs(live, event_id):
+    raw = raw_event("2026-11-28T00:05:20Z", event_id=event_id)
+    raw["data"]["win"]["system"].pop("providerName")
+    assert live.LiveAdapter._feature_input(raw)
+
+
+@pytest.mark.parametrize("event_id", ["", "bad-id", None])
+def test_uncertain_native_event_id_is_reviewed_not_ignored(enrolled_live, event_id):
+    adapter, current, start = enrolled_live
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc", "records": [{
+            "offset": 1000, "raw": raw_event("2026-11-28T00:05:20Z", event_id=event_id),
+        }],
+    })
+    with adapter.connection() as db:
+        row = db.execute("SELECT status,error FROM raw_events WHERE occurrence LIKE '%:1000'")
+        assert tuple(row.fetchone()) == ("QUARANTINED", "live:invalid_native_event_id")
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    record = adapter.finalize()[0]
+    assert record["quality_status"] == "PARTIAL"
+
+
+def test_feature_admission_upgrade_keeps_raw_and_historical_outcomes(enrolled_live, live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    original = adapter.finalize()[0]
+    with adapter.connection() as db:
+        # Emulate a pre-upgrade unknown host event scheduled by the old adapter.
+        row = dict(db.execute("SELECT * FROM raw_events LIMIT 1").fetchone())
+        raw = {"timestamp": "2026-11-28T00:05:20Z", "agent": {"name": "NET-SENSOR"},
+               "full_log": "df -P /"}
+        native = json.dumps(raw, sort_keys=True, separators=(",", ":"))
+        db.execute(
+            "INSERT INTO raw_events(occurrence,alert_id,digest,raw_json,received_at,event_at,"
+            "status,incident_id,close_at) VALUES (?,?,?,?,?,?,'INGESTED','old-noise',?)",
+            ("legacy-noise", "old-noise", hashlib.sha256(native.encode()).hexdigest(),
+             native, row["received_at"], row["event_at"], row["close_at"]),
+        )
+        db.execute("DELETE FROM metadata WHERE key='feature_admission_v1'")
+    restarted = live.LiveAdapter(adapter.root, clock=lambda: current[0])
+    with restarted.connection() as db:
+        migrated = db.execute("SELECT * FROM raw_events WHERE occurrence='legacy-noise'").fetchone()
+        history = json.loads(db.execute("SELECT result_json FROM finalized").fetchone()[0])
+    assert migrated["status"] == "IGNORED"
+    assert migrated["raw_json"] == native
+    assert migrated["digest"] == hashlib.sha256(native.encode()).hexdigest()
+    assert migrated["incident_id"] == "old-noise"  # Historical link remains auditable.
+    assert original == history
+
+
+def test_process_exit_remains_identity_context_without_unknown_queue(enrolled_live):
+    adapter, _, _ = enrolled_live
+    raw = raw_event("2026-11-28T00:05:20Z", event_id="5")
+    raw["data"]["win"]["system"].update({
+        "providerName": "Microsoft-Windows-Sysmon",
+        "channel": "Microsoft-Windows-Sysmon/Operational",
+    })
+    raw["data"]["win"]["eventdata"] = {
+        "processGuid": "{12345678-1234-1234-1234-123456789abc}",
+        "processId": "1234", "image": "C:\\Windows\\System32\\curl.exe",
+        "utcTime": "2026-11-28 00:05:20.000",
+    }
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{"offset": 1000, "raw": raw}],
+    })
+    with adapter.connection() as db:
+        row = db.execute("SELECT * FROM raw_events WHERE occurrence LIKE '%:1000'").fetchone()
+    assert row["status"] == "INGESTED"
+    assert row["incident_id"] is row["close_at"] is None
+    with adapter.features._connection() as db:
+        assert db.execute("SELECT count(*) FROM process_identity_events").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM wazuh_alerts").fetchone()[0] == 2
+
+
+def test_bounded_page_counts_incidents_instead_of_dense_raw_anchors(enrolled_live, monkeypatch):
+    adapter, current, start = enrolled_live
+    records = []
+    for index in range(28):
+        raw = raw_event("2026-11-28T00:05:20Z")
+        if index >= 24:
+            raw["data"]["win"]["eventdata"]["ipAddress"] = f"10.40.0.{index}"
+        records.append({"offset": 1000 + index, "raw": raw})
+    adapter.ingest({"stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc", "records": records})
+    adapter._recover_pending()
+    with adapter.connection() as db:
+        assert db.execute("SELECT count(DISTINCT incident_id) FROM raw_events").fetchone()[0] == 5
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    called = []
+    original = adapter.features.finalize_window
+
+    def tracked(alert_id, **kwargs):
+        called.append(alert_id)
+        return original(alert_id, **kwargs)
+
+    monkeypatch.setattr(adapter.features, "finalize_window", tracked)
+    # This test isolates page membership; the separate deadline test covers time budgets.
+    monkeypatch.setattr("time.monotonic", lambda: 0.0)
+    adapter.finalize(max_windows=3, max_returns=64)
+    assert len(called) == len(set(called)) == 3
+
+
+def test_background_close_cache_keeps_late_input_and_targeted_checks(enrolled_live, monkeypatch):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    result = adapter.finalize(max_windows=24, max_returns=64)[0]
+    assert result["quality_status"] == "COMPLETE"
+    core_derive = adapter.features._derive_batch
+    calls = []
+
+    def tracked(*args, **kwargs):
+        calls.append(args)
+        return core_derive(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.features, "_derive_batch", tracked)
+    adapter.finalize(max_windows=24, max_returns=64)
+    assert not calls
+    closed = []
+    core_close = adapter.features.finalize_window
+
+    def tracked_close(*args, **kwargs):
+        closed.append(args)
+        return core_close(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.features, "finalize_window", tracked_close)
+    adapter.finalize(incident_id=result["incident"]["incident_id"])
+    assert len(closed) == 1  # Every closure guard still executes on dispatch.
+    current[0] = start + 670
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc", "records": [{
+            "offset": 1000, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625"),
+        }],
+    })
+    changed = adapter.finalize(max_windows=24, max_returns=64)[0]
+    assert len(calls) == 1
+    assert changed["quality_status"] == "PARTIAL"
+    assert "live:closure_invalidated" in changed["incident"]["review_reasons"]
+
+
+def test_background_cache_invalidates_cross_bucket_process_identity(enrolled_live, monkeypatch):
+    from api.app.contracts import WazuhAlert
+
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    adapter.finalize(max_windows=24, max_returns=64)
+    original = adapter.features._derive_batch
+    calls = []
+
+    def tracked(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.features, "_derive_batch", tracked)
+    with adapter.features._connection() as db:
+        alerts = [WazuhAlert.model_validate_json(row[0]) for row in db.execute(
+            "SELECT payload_json FROM wazuh_alerts ORDER BY alert_id"
+        )]
+    identity = WazuhAlert.model_validate(raw_event(
+        "2026-11-28T00:01:00Z", native_id="earlier-creation", event_id="1",
+    ))
+    adapter.features._aggregate_alerts(alerts, window_minutes=5, process_context=[identity])
+    assert len(calls) == 1
+
+
+def test_background_cache_does_not_hide_quarantine_or_transport_changes(enrolled_live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    assert adapter.finalize(max_windows=24, max_returns=64)[0]["quality_status"] == "COMPLETE"
+    malformed = raw_event("2026-11-28T00:05:25Z", event_id="1")
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{"offset": 1000, "raw": malformed}],
+    })
+    transport_mark(adapter, start, current[0], healthy=False)
+    record = adapter.finalize(max_windows=24, max_returns=64)[0]
+    assert record["quality_status"] == "PARTIAL"
+    assert "live:quarantined_input_in_window" in record["incident"]["review_reasons"]
+
+
+@pytest.mark.parametrize("failure", ["retention", "closure_digest", "source_change"])
+def test_batch_cache_never_bypasses_core_closure_guards(enrolled_live, failure, monkeypatch):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    first = adapter.finalize(max_windows=24, max_returns=64)[0]
+    assert first["quality_status"] == "COMPLETE"
+    if failure == "retention":
+        current[0] = start + 90_000
+        with adapter.connection() as db:
+            anchor_id = db.execute("SELECT alert_id FROM raw_events LIMIT 1").fetchone()[0]
+        with pytest.raises(ValueError, match="retention"):
+            adapter.features.finalize_window(anchor_id, window_minutes=5)
+        return
+    elif failure == "closure_digest":
+        with adapter.features._connection() as db:
+            db.execute("UPDATE closed_feature_windows SET input_hash='changed'")
+    else:
+        monkeypatch.setattr("api.app.feature_state.http_config_fingerprint", lambda: "changed")
+    # Targeted checks must re-run these guards even with a warm aggregation cache.
+    record = adapter.finalize(incident_id=first["incident"]["incident_id"])[0]
+    assert record["quality_status"] == "PARTIAL"
+    assert "live:closure_invalidated" in record["incident"]["review_reasons"]
+
+
 def test_v6_outbox_survives_restart_and_requires_exact_ack(
     enrolled_live, live
 ):

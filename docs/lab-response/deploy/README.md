@@ -15,7 +15,7 @@ Thực hiện các phần theo thứ tự; không ghép lệnh từ runbook coll
 | `install-forwarder.sh` | Cài reader Archives trên Wazuh manager dưới tài khoản riêng |
 | `labctl.py` | Operator CLI qua TLS: kiểm tra trạng thái, arm/disarm, thử chức năng, review-account, approve-account và export |
 
-Tag `lab-response-v1.0.2` gồm các sửa đổi của Kiên đến `3f61541` và quy trình
+Tag `lab-response-v1.0.3` gồm các sửa đổi của Kiên đến `3f61541` và quy trình
 duyệt Account theo SID và SHA-256 của bằng chứng. Chỉ triển khai khi tag có trên
 GitHub và SHA của checkout trùng SHA đầy đủ do người phát hành công bố.
 Bundle Windows/forwarder là cấu hình riêng sinh tại lab và chuyển qua kênh xác thực;
@@ -32,6 +32,11 @@ Với bundle đang chạy, làm phần 3B. Disarm, kiểm tra rollback tại end
 giữ nguyên private root, state SQLite, chứng thư, policy, baseline, checkpoint
 và journal. Cập nhật đường dẫn nguồn dùng để build rồi tạo lại riêng container
 `lab-autoresponse`. Phần 3B chỉ rõ khi nào cần cập nhật forwarder hoặc executor.
+
+Với backlog finalize trên v1.0.2, làm thêm
+[hướng dẫn nâng cấp throughput](../Ki%C3%AAn%20-%20N%C3%A2ng%20c%E1%BA%A5p%20Live%20throughput%20-%2020261201.txt).
+Chỉ rebuild companion; forwarder/executor không đổi. Giữ stream và baseline đang
+healthy, dọn backlog trong SHADOW rồi mới nghiệm thu cửa sổ live mới.
 
 Đối với một quyết định Account `ASSISTED`, operator chạy `review-account`, đối
 chiếu SID native và đọc các lý do chặn trước khi gọi `approve-account` với

@@ -1,0 +1,156 @@
+KIÊN — NÂNG CẤP LIVE THROUGHPUT VÀ TIẾP TỤC NGHIỆM THU
+01/12/2026 • Release lab-response-v1.0.3
+
+1. PHẠM VI
+
+Bản này xử lý backlog incident trên SOC-AI. Kiên không cần tự viết bản vá.
+Mọi mã nguồn nằm trên GitHub tại tag lab-response-v1.0.3. Giữ model, policy,
+baseline/capture, private bundle, SQLite, journal, token và checkpoint hiện tại.
+Không thu lại TRAIN, không reset stream đang healthy, không chạy lại bootstrap.
+Forwarder và executor không thay đổi so với v1.0.2; chỉ rebuild companion SOC-AI.
+
+Các thay đổi:
+- Native log ngoài phạm vi feature Account/C2 được giữ nguyên trong raw_events,
+  có status IGNORED và scope_reason=live:outside_feature_profile; không tạo hàng
+  nghìn incident không có dữ liệu cho mô hình. Mọi EVE alert/flow/dns/http/tls
+  đang được hỗ trợ, Security4624/4625 và Sysmon1/3/5/22 vẫn được giữ.
+- Sysmon5 vẫn vào feature store và process lifetime index. Đây là context kiểm
+  chứng vòng đời tiến trình; không xếp một incident unknown riêng để finalize.
+- Mỗi trang finalize tính theo incident riêng biệt. Nhiều raw của một incident
+  không chiếm hết giới hạn24. Hai làn đóng lần đầu/recheck vẫn luân phiên.
+- Cache chỉ dùng lại kết quả phép tính aggregation khi toàn bộ alerts và process
+  context giống hệt. Core vẫn chạy kiểm tra source, watermark, retention, arrival,
+  digest closure mỗi lần, kể cả ngay trước dispatch. Cache mất khi restart;
+  giới hạn64 batch và16MiB JSON. Không dùng cache để cấp quyền phản ứng.
+- Lần khởi động đầu phân loại lại PENDING/INGESTED ngoài phạm vi; giữ nguyên raw
+  bytes, ID, hash, snapshot và lịch sử. Không xóa finalized/outbox/control incident
+  cũ. Có thể còn quyết định unknown lịch sử trong hồ sơ, đó không phải log mới.
+
+Không tăng freshness, không sửa timestamp, không bỏ sự kiện đến muộn, không đổi
+threshold/risk/OOD hoặc nới quyền Account/C2. Không đổi5phút+grace60giây.
+Ngân sách2giây là giới hạn bắt đầu thêm công việc, không ngắt giữa một phép
+aggregation/transaction. Một lượt lạnh có thể vượt2giây; không tuyên bố hard limit.
+
+2. LẤY CODE TỪ GITHUB
+
+Trên SOC-AI, user sở hữu private bundle, shell Bash:
+
+  umask 022
+  export LAB_TAG='lab-response-v1.0.3'
+  export LAB_CODE="$HOME/datn-lab-response-v1.0.3"
+  git ls-remote --exit-code --refs https://github.com/lethinhlord/Repo.git "refs/tags/$LAB_TAG" || exit 1
+  test ! -e "$LAB_CODE" || { echo 'Thư mục đã tồn tại; kiểm đúng release hoặc chọn thư mục mới'; exit 1; }
+  git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE" || exit 1
+  cd "$LAB_CODE" || exit 1
+  git status --short
+  git rev-parse HEAD
+  git rev-parse "$LAB_TAG^{commit}"
+  sha256sum docs/lab-response/assets/model.tar.gz
+
+Hai SHA commit phải khớp nhau và SHA release Thịnh công bố. Checkout sạch.
+Model SHA256 phải là:
+1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0
+
+3. DISARM, KHÉP LEASE, BACKUP RỒI REBUILD
+
+Đọc phần3B và7 của Kiên - AutoResponse.txt trong chính checkout mới này. Dùng
+đúng LAB_ROOT và project Compose đang chạy; không tạo bundle/volume thay thế.
+
+  read -r -p 'Private LAB_ROOT đang sử dụng: ' LAB_ROOT
+  export LAB_ROOT
+  test -f "$LAB_ROOT/compose.env" && test -d "$LAB_ROOT/state" || exit 1
+  umask 077
+  export UPGRADE_EVIDENCE="$(mktemp -d "$HOME/datn-live-throughput.XXXXXXXX")"
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" disarm || exit 1
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" export --output "$UPGRADE_EVIDENCE/control-before.json" || exit 1
+
+Tạm ngừng lịch workflow phản ứng n8n. Kiểm SHADOW và từng operation; chờ lease
+đã áp dụng ROLLED_BACK cùng probe AFTER. Giữ worker/watchdog/rollback task đang
+chạy để khôi phục TTL. UNKNOWN/FAILED/ROLLBACK_FAILED phải đối chiếu console.
+Chỉ tiếp tục khi không còn lease cần phục hồi hoặc job chưa xác định kết quả.
+
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response -f docs/lab-response/deploy/compose.yaml stop lab-autoresponse || exit 1
+  cp -a -- "$LAB_ROOT/state" "$LAB_ROOT/compose.env" "$UPGRADE_EVIDENCE/" || exit 1
+  git rev-parse HEAD > "$UPGRADE_EVIDENCE/source-commit.txt"
+  printf 'CODE_ROOT="%s"\n' "$LAB_CODE"
+  nano "$LAB_ROOT/compose.env"
+
+Chỉ sửa CODE_ROOT bằng đường dẫn vừa in. Giữ tất cả giá trị khác. Sau đó thực
+hiện nguyên phần7 của Kiên - AutoResponse.txt để kiểm build context, UID/GID,
+sqlite-tmp0700 và các mount trước khi up --build. Không dùng docker compose down
+-v, không xóa database, không sửa trực tiếp row để làm COMPLETE.
+
+Lần khởi động đầu có migration phân loại backlog; chờ service sẵn sàng rồi mới
+bật lại lịch n8n. Nếu migration lỗi, giữ service dừng và lưu log; bản backup gồm
+cả state/WAL dùng cho chẩn đoán. Không đổi processing/source fingerprint để ép mở
+cache. SQLite hiện hữu và baseline phải vẫn đúng source đã enroll.
+
+Lưu checksum runtime, đối chiếu với checkout GitHub:
+
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response -f docs/lab-response/deploy/compose.yaml exec -T lab-autoresponse python - <<'PY' > "$UPGRADE_EVIDENCE/runtime-sha256.json"
+import hashlib,json
+from pathlib import Path
+files=("docs/lab-response/lab_runtime/live.py","docs/lab-response/lab_runtime/service.py","docs/lab-response/lab_runtime/forwarder.py","docs/lab-response/assets/model.tar.gz")
+print(json.dumps({name:hashlib.sha256((Path('/app')/name).read_bytes()).hexdigest() for name in files},indent=2))
+PY
+  test "$?" -eq 0 || exit 1
+  python3 - "$LAB_CODE" "$UPGRADE_EVIDENCE/runtime-sha256.json" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+root=Path(sys.argv[1]); actual=json.loads(Path(sys.argv[2]).read_bytes())
+for name,value in actual.items():
+    if hashlib.sha256((root/name).read_bytes()).hexdigest()!=value:
+        raise SystemExit('Runtime khác checkout: '+name)
+print('PASS runtime source/model hashes')
+PY
+  test "$?" -eq 0 || exit 1
+
+4. DỌN BACKLOG BẰNG XỬ LÝ THẬT, GIỮ SHADOW
+
+Bật lịch workflow n8n trở lại khi mode vẫn SHADOW. Chỉ một lịch gọi tick hiện có;
+không mở nhiều vòng tick song song để tăng tốc. Không ARM trong bước này.
+
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" state > "$UPGRADE_EVIDENCE/state-first.json" || exit 1
+  python3 - "$UPGRADE_EVIDENCE/state-first.json" <<'PY'
+import json,sys
+state=json.load(open(sys.argv[1])); live=state['live']
+print(json.dumps({k:live[k] for k in ('records','feature_admission','due_unfinalized_incidents','transport')},indent=2))
+assert state['mode']=='SHADOW'
+assert live['feature_admission']['version']==1
+PY
+
+State phải có feature_admission.version=1. due_unfinalized_incidents đếm incident
+đến hạn trong phạm vi feature chưa có closure, không phải số raw hoặc tổng lịch
+sử. Theo dõi chỉ số này sau vài tick và giữ log thời gian thực của n8n/controller.
+Số IGNORED tăng khi migration phân loại noise là dự kiến; số raw, occurrence,
+raw_json và digest phải được bảo toàn trong backup/DB sau nâng cấp.
+
+Để nghiệm thu một cửa sổ mới: PENDING phải được xử lý, transport healthy/fresh/EOF
+mới và không có lỗi source/baseline/quarantine liên quan; due_unfinalized_incidents
+phải về0 trước khi bắt đầu actor. Với backlog cũ đã vượt retention, closure đúng
+có thể PARTIAL/review; không ép thành COMPLETE. Nếu backlog không giảm hoặc tick
+vẫn timeout, lưu state/log/DB và báo Thịnh; không hạ guard và không ARM.
+
+  docker compose --env-file "$LAB_ROOT/compose.env" -p datn-lab-response -f docs/lab-response/deploy/compose.yaml logs --since 15m --no-color lab-autoresponse > "$UPGRADE_EVIDENCE/controller-after.log"
+  python3 docs/lab-response/deploy/labctl.py --private "$LAB_ROOT" export --output "$UPGRADE_EVIDENCE/control-after-drain.json" || exit 1
+
+5. TIẾP TỤC BENIGN RỒI JITTER AUTO
+
+Run benign INC-FV3-48E095094E10 cũ giữ nguyên raw, nonce và evidence. Cần để
+controller đóng/review nó trên source mới để chẩn đoán. Nếu freshness đã hết,
+không dùng lại nó để chứng nhận phản ứng mới hoặc đổi timestamp cho còn hạn.
+
+Khi backlog đã thoát và nguồn live đạt, làm phần11 của Kiên - AutoResponse.txt:
+chọn hai bucket mới riêng biệt, benign trước, jitter sau; độc lập BEFORE/DURING/
+AFTER và rollback TTL. Baseline còn hiệu lực/đúng capture thì dùng tiếp. Baseline
+hết hạn mới làm quy trình renewal hiện có, bảo toàn state/capture cũ.
+
+Giữ rõ nhãn: SHADOW/ASSISTED, FUNCTIONAL_TEST, HUMAN_APPROVED và AI_AUTO_LAB.
+Chỉ kết luận AUTO thực khi có quyết định mới đủ guard, operation AI_AUTO_LAB,
+receipt và probe containment/rollback thật. Kiểm thử code/Docker/replay trên máy
+Thịnh chưa chứng nhận tác động trên4VM của Kiên.
+
+Gói bàn giao lần này gồm source SHA; runtime/model hash; state trước/sau; log
+n8n/controller/forwarder có UTC; DB đã dừng hoặc SQLite backup nhất quán; raw
+native; output actor và access log cùng nonce; probe; receipt; journal; SHA256.
+Không gửi credential/CA private key lên GitHub. Không cần Kiên sửa source.
