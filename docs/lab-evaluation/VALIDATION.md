@@ -1,4 +1,16 @@
-# Release verification — evaluation-v1.0.0
+# Release verification
+
+## evaluation-v1.1.0
+
+The one-night option registers a deadline with its UTC offset and uses consecutive
+validation and locked test blocks. All 31 evaluation tests passed, including a
+CLI rehearsal that begins TEST in the next eligible bucket after freeze and
+checks the single-use opening. The rehearsal used fixtures. The four-VM
+collection remains an operator task. Repository Ruff and the Docker CLI help
+check passed. Timing is a planning estimate. Across-day repeatability needs
+observations from additional days.
+
+## evaluation-v1.0.0
 
 Status: software verified; prospective native VALIDATION/TEST **not yet collected**.
 
