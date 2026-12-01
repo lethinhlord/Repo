@@ -1,5 +1,8 @@
 KIÊN - TRIỂN KHAI VÀ NGHIỆM THU AUTO RESPONSE TRÊN LAB 4 VM
-Tag bàn giao lab-response-v1.0.2 | cập nhật 30/11/2026
+Tag bàn giao lab-response-v1.0.3 | cập nhật 01/12/2026
+
+Nâng cấp từ v1.0.2 khi gặp backlog finalize: đọc thêm file cùng thư mục
+Kiên - Nâng cấp Live throughput - 20261201.txt. Giữ stream/baseline đang healthy.
 
 1. KẾT QUẢ BÀN GIAO VÀ GIỚI HẠN
 
@@ -130,8 +133,8 @@ và thay đổi duyệt Account theo bằng chứng ở phần 11. Lấy SHA đ�
 triển khai khi tag đã có trên GitHub. Tạo checkout riêng ở vị trí chưa tồn tại:
 
   umask 022
-  export LAB_TAG='lab-response-v1.0.2'
-  export LAB_CODE="$HOME/datn-lab-response-v1.0.2"
+  export LAB_TAG='lab-response-v1.0.3'
+  export LAB_CODE="$HOME/datn-lab-response-v1.0.3"
   git ls-remote --exit-code --refs https://github.com/lethinhlord/Repo.git "refs/tags/$LAB_TAG" || { echo 'Chưa xác minh được tag trên GitHub'; exit 1; }
   test ! -e "$LAB_CODE" || { echo 'Checkout đã có; chọn thư mục mới'; exit 1; }
   git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE"
@@ -147,18 +150,18 @@ khác/bỏ kiểm SHA. Umask022 để code đọc được bởi UID runtime; bo
 private bundle bằng umask077. Code là public, enrollment là private.
 
 Trên Windows dùng Git clone cùng tag vào thư mục mới. Chưa có Git thì tải source
-ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.2.zip
+ZIP của đúng tag tại https://github.com/lethinhlord/Repo/archive/refs/tags/lab-response-v1.0.3.zip
 và giải nén; không tải từng script từ main. Nếu có Git, PowerShell có thể clone:
 
-  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.2'
+  $WinSource = Join-Path $env:USERPROFILE 'datn-lab-response-v1.0.3'
   if (Test-Path -LiteralPath $WinSource) { throw 'Source đã tồn tại; chọn directory mới' }
-  git clone --branch lab-response-v1.0.2 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
+  git clone --branch lab-response-v1.0.3 --depth 1 https://github.com/lethinhlord/Repo.git $WinSource
   if ($LASTEXITCODE -ne 0) { throw 'Clone không thành công; không dùng source khác' }
   git -C $WinSource rev-parse HEAD
 
 Mở Windows PowerShell5.1 elevated64-bit, đặt đúng đường dẫn nguồn đã lấy:
 
-  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.2 trên Windows'
+  $Repo = Read-Host 'Đường dẫn checkout/extract tag lab-response-v1.0.3 trên Windows'
   $Inventory = Join-Path $env:USERPROFILE ('Desktop\datn-endpoint-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
   & (Join-Path $Repo 'docs\lab-response\Get-EndpointInfo.ps1') -OutputPath $Inventory
   Get-Content -LiteralPath $Inventory

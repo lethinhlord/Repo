@@ -11,12 +11,14 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
 from api.app.contracts import WazuhAlert
 from api.app.feature_state import FeatureStateConflictError, FeatureStateStore
 from ml.context import load_baseline, verify_baseline_capture
+from ml.feature_pipeline import _family
 from ml.http_features import HTTP_SCHEMA_VERSION
 from ml.http_pipeline import ROOT, _collection_config
 from ml.telemetry import event_time, suricata_payload, windows_fields
@@ -24,6 +26,49 @@ from ml.telemetry import event_time, suricata_payload, windows_fields
 from .wire import MAX_BODY, MAX_RECORDS, canonical
 from .wire import sign_envelope as sign_envelope
 from .wire import verify_envelope as verify_envelope
+
+
+class LiveFeatureStateStore(FeatureStateStore):
+    """Cache only pure aggregation; every core closure guard still executes.
+
+    All native alerts and cross-window process context participate in the key.
+    Raw arrival checks, retention, immutable closure hashes and source binding
+    remain in FeatureStateStore.finalize_window, including targeted dispatch.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._batches = OrderedDict()
+        self._batch_bytes = 0
+
+    def _derive_batch(self, alerts, *, window_minutes, process_context):
+        return super()._aggregate_alerts(
+            alerts, window_minutes=window_minutes, process_context=process_context,
+        )
+
+    def _aggregate_alerts(self, alerts, *, window_minutes, process_context):
+        self._check_source()
+        key = hashlib.sha256(canonical([
+            window_minutes,
+            [alert.model_dump(mode="json") for alert in alerts],
+            [alert.model_dump(mode="json") for alert in process_context],
+        ])).hexdigest()
+        if key in self._batches:
+            response_type, payload = self._batches[key]
+            self._batches.move_to_end(key)
+            return response_type.model_validate_json(payload)
+        result = self._derive_batch(
+            alerts, window_minutes=window_minutes, process_context=process_context,
+        )
+        payload = result.model_dump_json()
+        size = len(payload.encode())
+        if size <= 1024 * 1024:
+            self._batches[key] = (type(result), payload)
+            self._batch_bytes += size
+            while len(self._batches) > 64 or self._batch_bytes > 16 * 1024 * 1024:
+                _, (_, removed) = self._batches.popitem(last=False)
+                self._batch_bytes -= len(removed.encode())
+        return result
 
 
 class LiveAdapter:
@@ -40,7 +85,7 @@ class LiveAdapter:
         self.path = self.root / "live.sqlite3"
         self.clock = clock
         self.lock = threading.RLock()
-        self.features = FeatureStateStore(
+        self.features = LiveFeatureStateStore(
             self.root / "feature-state.sqlite3", feature_profile=HTTP_SCHEMA_VERSION
         )
         config = _collection_config()
@@ -107,6 +152,8 @@ class LiveAdapter:
             columns = {row[1] for row in db.execute("PRAGMA table_info(raw_events)")}
             if "provisional_json" not in columns:
                 db.execute("ALTER TABLE raw_events ADD COLUMN provisional_json TEXT")
+            if "scope_reason" not in columns:
+                db.execute("ALTER TABLE raw_events ADD COLUMN scope_reason TEXT")
             db.execute("INSERT OR IGNORE INTO metadata VALUES ('activated_at',?)", (str(clock()),))
             migrated = db.execute(
                 "SELECT value FROM metadata WHERE key='outbox_initialized'"
@@ -128,6 +175,56 @@ class LiveAdapter:
                     "SELECT value FROM metadata WHERE key='activated_at'",
                 ).fetchone()[0]
             )
+            if db.execute(
+                "SELECT 1 FROM metadata WHERE key='feature_admission_v1'"
+            ).fetchone() is None:
+                # Reclassify scheduling only. Keep every native byte, old feature,
+                # closure and delivery revision for audit; never delete evidence.
+                for row in db.execute(
+                    "SELECT occurrence,raw_json FROM raw_events "
+                    "WHERE status IN ('PENDING','INGESTED')"
+                ).fetchall():
+                    raw = json.loads(row["raw_json"])
+                    if not self._feature_input(raw):
+                        db.execute(
+                            "UPDATE raw_events SET status='IGNORED',"
+                            "scope_reason='live:outside_feature_profile' WHERE occurrence=?",
+                            (row["occurrence"],),
+                        )
+                    elif windows_fields(raw)[0] == "5" and self._native_source(raw) == "sysmon":
+                        db.execute(
+                            "UPDATE raw_events SET incident_id=NULL,close_at=NULL,"
+                            "scope_reason='live:process_lifetime_context' WHERE occurrence=?",
+                            (row["occurrence"],),
+                        )
+                db.execute("INSERT INTO metadata VALUES ('feature_admission_v1','1')")
+
+    @staticmethod
+    def _feature_input(raw):
+        """Keep model inputs and uncertain native evidence; archive unrelated noise.
+
+        Reuse the core classifier for normalized adapters so this admission step
+        cannot silently remove a supported Account/C2 input. Event 5 is required
+        process-lifetime context even though it has no standalone model family.
+        """
+        event_id, _, _ = windows_fields(raw)
+        data = raw.get("data")
+        if (
+            event_id in {"1", "3", "5", "22", "4624", "4625"}
+            or suricata_payload(raw) is not None
+            or (
+                isinstance(data, dict) and isinstance(data.get("win"), dict)
+                and not event_id.isdecimal()
+            )
+        ):
+            return True
+        envelope = dict(raw, id="live-admission")
+        envelope.setdefault("rule", {"id": "archive-raw", "level": 0})
+        try:
+            return _family(WazuhAlert.model_validate(envelope)) in {"account", "c2"}
+        except (ValueError, TypeError):
+            # Malformed evidence must go through quarantine, not disappear.
+            return True
 
     @contextmanager
     def timed_lock(self, operation):
@@ -218,11 +315,18 @@ class LiveAdapter:
                     agent = raw.get("agent")
                     if not isinstance(agent, dict) or not isinstance(agent.get("name"), str):
                         reason = "live:missing_agent_identity"
-                    ignored = isinstance(agent, dict) and agent.get("name") not in self.agents
+                    agent_name = agent.get("name") if isinstance(agent, dict) else None
+                    foreign = isinstance(agent_name, str) and agent_name not in self.agents
+                    outside = (
+                        isinstance(agent_name, str)
+                        and agent_name in self.agents and not self._feature_input(raw)
+                    )
+                    ignored = foreign or outside
                     status = "IGNORED" if ignored else "QUARANTINED" if reason else "PENDING"
                     db.execute(
                         "INSERT INTO raw_events(occurrence,alert_id,digest,raw_json,received_at,"
-                        "event_at,status,error,incident_id,close_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        "event_at,status,error,incident_id,close_at,scope_reason) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             occurrence,
                             alert_id,
@@ -234,6 +338,7 @@ class LiveAdapter:
                             None if ignored else reason,
                             None,
                             None,
+                            "live:outside_feature_profile" if outside else None,
                         ),
                     )
                     if ignored:
@@ -424,6 +529,13 @@ class LiveAdapter:
             envelope = dict(raw, id=row["alert_id"])
             envelope.setdefault("rule", {"id": "archive-raw", "level": 0})
             try:
+                event_id = windows_fields(raw)[0]
+                data = raw.get("data")
+                if (
+                    isinstance(data, dict) and isinstance(data.get("win"), dict)
+                    and not event_id.isdecimal()
+                ):
+                    raise ValueError("live:invalid_native_event_id")
                 if windows_fields(raw)[0] in {"1", "5"} and self._native_source(raw) != "sysmon":
                     # Historical/core adapters intentionally accept provider-less process
                     # records. A live feed must not seed that cache without native proof.
@@ -431,15 +543,19 @@ class LiveAdapter:
                 alert = WazuhAlert.model_validate(envelope)
                 result = self.features.ingest(alert, window_minutes=5)
                 bucket = math.floor(row["event_at"] / 300) * 300
+                context_only = windows_fields(raw)[0] == "5"
                 with self.connection() as db:
                     db.execute(
                         "UPDATE raw_events SET status='INGESTED',incident_id=?,close_at=?,"
-                        "provisional_json=? "
+                        "provisional_json=?,scope_reason=? "
                         "WHERE occurrence=?",
                         (
-                            result.feature.incident.incident_id,
-                            bucket + 300 + self.features.late_arrival_grace_seconds,
+                            None if context_only else result.feature.incident.incident_id,
+                            None if context_only else (
+                                bucket + 300 + self.features.late_arrival_grace_seconds
+                            ),
                             result.model_dump_json(),
+                            "live:process_lifetime_context" if context_only else None,
                             row["occurrence"],
                         ),
                     )
@@ -521,6 +637,12 @@ class LiveAdapter:
                     "FROM raw_events r LEFT JOIN finalized f ON f.incident_id=r.incident_id "
                     "WHERE r.status='INGESTED' AND r.close_at<=? "
                     "AND (r.close_at>=? OR f.incident_id IS NULL) "
+                    # Limit distinct incidents, never individual records from a
+                    # dense incident. The incident index makes this anti-join bounded.
+                    "AND NOT EXISTS (SELECT 1 FROM raw_events earlier "
+                    "WHERE earlier.incident_id=r.incident_id AND earlier.status='INGESTED' "
+                    "AND (earlier.received_at,earlier.occurrence)"
+                    "<(r.received_at,r.occurrence)) "
                 )
                 if target_id is not None:
                     anchors = db.execute(
@@ -875,12 +997,24 @@ class LiveAdapter:
                 for r in db.execute("SELECT status,count(*) FROM raw_events GROUP BY status")
             }
             errors = db.execute(
-                "SELECT count(*) FROM raw_events WHERE error IS NOT NULL"
+                "SELECT count(*) FROM raw_events WHERE error IS NOT NULL AND status!='IGNORED'"
+            ).fetchone()[0]
+            scope = dict(db.execute(
+                "SELECT scope_reason,count(*) FROM raw_events WHERE scope_reason IS NOT NULL "
+                "GROUP BY scope_reason"
+            ))
+            due = db.execute(
+                "SELECT count(DISTINCT r.incident_id) FROM raw_events r "
+                "LEFT JOIN finalized f ON f.incident_id=r.incident_id "
+                "WHERE r.status='INGESTED' AND r.close_at<=? AND f.incident_id IS NULL",
+                (self.clock(),),
             ).fetchone()[0]
         return {
             "activated_at": self.activated_at,
             "records": counts,
             "review_records": errors,
+            "feature_admission": {"version": 1, "records": scope},
+            "due_unfinalized_incidents": due,
             "source_fingerprint": self.features.source_fingerprint,
             "window_seconds": 300,
             "grace_seconds": self.features.late_arrival_grace_seconds,
