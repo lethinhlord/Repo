@@ -6,13 +6,13 @@ import hashlib
 import json
 import tarfile
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 from .common import (
     ENGINE,
     HOME,
     canonical,
+    check_bucket,
     digest,
     file_hash,
     load,
@@ -81,8 +81,10 @@ def start(root, registry, protocol, slot):
         raise ValueError(
             "preserve the registered randomized order; next slot is " + remaining[0]["slot"]
         )
+    frozen_at = None
     if selected["role"] == "locked_test":
-        check_freeze(root, registry, protocol)
+        freeze = check_freeze(root, registry, protocol)
+        frozen_at = load(within(root, freeze["path"]))["frozen_at"]
     if registry.get("TEST_RESERVED"):
         raise ValueError("locked test opening already consumed; no more collection changes")
     # Only one source activity at a time; a completed actor with missing observations
@@ -109,11 +111,7 @@ def start(root, registry, protocol, slot):
     bucket = (int(time.time()) // 300 + 1) * 300
     if bucket - time.time() < 90:
         bucket += 300
-    if (
-        datetime.fromtimestamp(bucket, UTC).date().isoformat()
-        != protocol["registered_days"][selected["role"]]
-    ):
-        raise ValueError("next bucket is not on this partition's registered UTC date")
+    check_bucket(protocol, selected["role"], bucket, frozen_at=frozen_at)
     nonce = (
         selected["nonce"]
         if attempt == 1
@@ -168,8 +166,11 @@ def main(argv=None):
     parser.add_argument("--registry", type=Path, default=Path("/evaluation-registry"))
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan")
-    plan.add_argument("--validation-date", required=True)
-    plan.add_argument("--test-date", required=True)
+    plan.add_argument("--validation-date")
+    plan.add_argument("--test-date")
+    plan.add_argument(
+        "--overnight-until", help="end of a prospective single session, ISO time with UTC offset"
+    )
     plan.add_argument("--windows-ip", required=True)
     plan.add_argument("--peer-ip", required=True)
     commands.add_parser("doctor")
@@ -202,21 +203,27 @@ def main(argv=None):
     if args.command == "plan":
         if any(root.iterdir()):
             raise ValueError("use an empty, new evaluation workspace")
-        (root / ".sqlite-tmp").mkdir(mode=0o700)
         protocol = make_protocol(
-            "/private", args.validation_date, args.test_date, args.windows_ip, args.peer_ip
+            "/private",
+            args.validation_date,
+            args.test_date,
+            args.windows_ip,
+            args.peer_ip,
+            overnight_until=args.overnight_until,
         )
+        (root / ".sqlite-tmp").mkdir(mode=0o700)
         save(root / "protocol.json", protocol)
         registry = Registry(args.registry, protocol, create=True)
         with (root / "schedule.csv").open("x", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(("slot", "role", "utc_date", "family", "ground_truth", "profile"))
+            period = "session_end_utc" if "session_end" in protocol else "utc_date"
+            writer.writerow(("slot", "role", period, "family", "ground_truth", "profile"))
             for row in protocol["rows"]:
                 writer.writerow(
                     (
                         row["slot"],
                         row["role"],
-                        protocol["registered_days"][row["role"]],
+                        protocol.get("session_end") or protocol["registered_days"][row["role"]],
                         row["family"],
                         row["label"],
                         row["profile"]["name"],
@@ -258,7 +265,11 @@ def main(argv=None):
                     {
                         "next": row["slot"],
                         "actor_vm": "Kali" if row["family"] == "account" else "Windows",
-                        "utc_date": protocol["registered_days"][row["role"]],
+                        **(
+                            {"session_end_utc": protocol["session_end"]}
+                            if "session_end" in protocol
+                            else {"utc_date": protocol["registered_days"][row["role"]]}
+                        ),
                         "role": row["role"],
                     }
                 )
@@ -415,14 +426,21 @@ def main(argv=None):
     elif args.command == "test":
         if not args.open_locked_test_once:
             raise ValueError("explicit --open-locked-test-once required")
-        check_freeze(root, registry, protocol)
+        freeze = check_freeze(root, registry, protocol)
         entries = commitments(registry, protocol, "locked_test")
         collection_environment(protocol)
         # Reservation precedes even case-file hash reads and model initialization.
         registry.put("TEST_RESERVED", {"cases": entries})
         from .benchmark import evaluate
 
-        receipt = evaluate(root, protocol, "locked_test", entries, ENGINE)
+        receipt = evaluate(
+            root,
+            protocol,
+            "locked_test",
+            entries,
+            ENGINE,
+            frozen_at=load(within(root, freeze["path"]))["frozen_at"],
+        )
         registry.put("TEST_REPORT", receipt)
         print(json.dumps(receipt))
     elif args.command == "check":

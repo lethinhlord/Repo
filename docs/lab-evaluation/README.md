@@ -3,8 +3,14 @@
 Operator handoff: [Kiên - Đánh giá ABC - 20261201.txt](Kiên%20-%20Đánh%20giá%20ABC%20-%2020261201.txt).
 
 This companion evaluates the already accepted `lab-response-v1.0.3` detector and
-policy. It adds 16 prospective validation checks and 16 locked test cases on two
-new UTC dates. The 48 TRAIN cases, model archive and live response implementation
+policy. It supports 16 prospective validation checks and 16 locked test cases.
+Use two UTC dates for a between-day assessment, or register a single collection
+session with `plan --overnight-until <ISO-8601 time with offset>`. The operator
+handoff uses the single-session option. The collection deadline covers the entire
+capture window. TEST can start in the first eligible bucket after validation freeze.
+Reports identify the design and the observed UTC dates. A one-session result
+measures performance under that session's conditions.
+The 48 TRAIN cases, model archive and live response implementation
 are unchanged. The saved development OOF thresholds are frozen before either
 partition; validation does **not** tune them. This is an explicit deviation from
 the original proposal's validation-based threshold selection.

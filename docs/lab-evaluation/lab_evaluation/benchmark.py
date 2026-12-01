@@ -9,7 +9,18 @@ import types
 from collections import Counter
 from pathlib import Path
 
-from .common import MODEL_SHA, canonical, digest, file_hash, instant, save, save_text, verify_engine
+from .common import (
+    MODEL_SHA,
+    canonical,
+    check_bucket,
+    digest,
+    file_hash,
+    instant,
+    save,
+    save_text,
+    utc,
+    verify_engine,
+)
 
 
 def replay(case):
@@ -357,7 +368,7 @@ def export_tables(workspace, role, report):
     return [{"path": str(p.relative_to(workspace)), "sha256": file_hash(p)} for p in paths]
 
 
-def evaluate(workspace, protocol, role, commitments, engine):
+def evaluate(workspace, protocol, role, commitments, engine, *, frozen_at=None):
     predictor = Predictor(engine)
     results = []
     buckets = set()
@@ -373,11 +384,7 @@ def evaluate(workspace, protocol, role, commitments, engine):
         if case["slot"] != slot["slot"] or case["opaque_id"] != slot["opaque_id"]:
             raise ValueError("case identity differs from registered slot")
         if not case.get("terminal_actor_failure"):
-            from datetime import UTC, datetime
-
-            day = datetime.fromtimestamp(case["bucket_start"], UTC).date().isoformat()
-            if day != protocol["registered_days"][role]:
-                raise ValueError("case UTC group differs from the registered partition")
+            check_bucket(protocol, role, case["bucket_start"], frozen_at=frozen_at)
             if case["bucket_start"] in buckets:
                 raise ValueError("two evaluation slots reused one native observation bucket")
             buckets.add(case["bucket_start"])
@@ -385,6 +392,12 @@ def evaluate(workspace, protocol, role, commitments, engine):
     report = {
         "version": "abc-prospective-assessment-v1",
         "role": role,
+        "collection_design": "SINGLE_SESSION_SEQUENTIAL_HOLDOUT"
+        if "session_end" in protocol
+        else "DISTINCT_UTC_DAYS",
+        "observation_bucket_dates_utc": sorted({utc(bucket)[:10] for bucket in buckets}),
+        "session_deadline_utc": protocol.get("session_end"),
+        "validation_frozen_at": frozen_at,
         "protocol_sha256": digest(protocol),
         "model_sha256": MODEL_SHA,
         "threshold_policy": protocol["threshold_policy"],

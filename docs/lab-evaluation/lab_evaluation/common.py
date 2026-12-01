@@ -164,13 +164,40 @@ def schedule(family, label, repetition, role):
     }
 
 
-def make_protocol(private, validation_date, test_date, windows_ip, peer_ip, now=None):
+def check_bucket(protocol, role, bucket, *, frozen_at=None):
+    if "session_end" in protocol:
+        if bucket < instant(protocol["created_at"]) or bucket + 480 > instant(
+            protocol["session_end"]
+        ):
+            raise ValueError("observation/capture window falls outside the registered session")
+        if role == "locked_test" and (frozen_at is None or bucket < instant(frozen_at)):
+            raise ValueError("overnight TEST observation must follow the validation freeze")
+    elif (
+        datetime.fromtimestamp(bucket, UTC).date().isoformat() != protocol["registered_days"][role]
+    ):
+        raise ValueError("case UTC group differs from the registered partition")
+
+
+def make_protocol(
+    private, validation_date, test_date, windows_ip, peer_ip, now=None, *, overnight_until=None
+):
     now = now or datetime.now(UTC)
-    dates = [date.fromisoformat(value) for value in (validation_date, test_date)]
-    if not date(2026, 12, 1) < dates[0] < dates[1] or dates[0] < now.date():
-        raise ValueError(
-            "use two new ordered UTC dates after 2026-12-01; do not reuse reviewed days"
-        )
+    if overnight_until is not None:
+        if validation_date is not None or test_date is not None:
+            raise ValueError("choose one overnight session or two UTC dates")
+        end = instant(overnight_until)
+        if not 0 < end - now.timestamp() <= 24 * 3600:
+            raise ValueError("overnight deadline must be in the future within 24 hours")
+        calendar = {"session_end": utc(end)}
+    else:
+        if not validation_date or not test_date:
+            raise ValueError("provide both UTC dates or --overnight-until with a time zone")
+        dates = [date.fromisoformat(value) for value in (validation_date, test_date)]
+        if not date(2026, 12, 1) < dates[0] < dates[1] or dates[0] < now.date():
+            raise ValueError(
+                "use two new ordered UTC dates after 2026-12-01; do not reuse reviewed days"
+            )
+        calendar = {"registered_days": {"validation": validation_date, "locked_test": test_date}}
     private = Path(private)
     config, sources = load(private / "service.json"), load(private / "sources.yaml")
     if len(config["endpoints"]) != 1:
@@ -210,14 +237,16 @@ def make_protocol(private, validation_date, test_date, windows_ip, peer_ip, now=
         "port": 8081,
         "hostname": policy["hostname"],
         "endpoint_id": policy["endpoint_id"],
-        "registered_days": dict(
-            zip(("validation", "locked_test"), (validation_date, test_date), strict=True)
-        ),
+        **calendar,
         "real_actions": False,
         "ti": "UNKNOWN",
         "maximum_attempts": 2,
         "confidence_intervals": None,
-        "uncertainty": "SMALL_SINGLE_HOST_TWO_DAY_ASSESSMENT",
+        "uncertainty": (
+            "SMALL_SINGLE_HOST_ONE_SESSION_NO_BETWEEN_DAY_ASSESSMENT"
+            if overnight_until is not None
+            else "SMALL_SINGLE_HOST_TWO_DAY_ASSESSMENT"
+        ),
         "rows": [],
     }
     for role in ("validation", "locked_test"):

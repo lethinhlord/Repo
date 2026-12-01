@@ -1,5 +1,5 @@
 KIÊN — THỰC HIỆN ĐÁNH GIÁ SO SÁNH A/B/C VÀ BÀN GIAO MỘT LẦN
-Ngày soạn: 01/12/2026. Source công cụ: tag evaluation-v1.0.0 trên GitHub.
+Bản chạy một đêm. Ngày soạn: 01/12/2026. Source công cụ: tag evaluation-v1.1.0 trên GitHub.
 Runtime được đánh giá: lab-response-v1.0.3; không sửa runtime để làm đẹp điểm.
 
 0. MỤC TIÊU, PHẠM VI VÀ VIỆC KHÔNG PHẢI LÀM LẠI
@@ -10,7 +10,7 @@ cũ làm TEST, không chạy lại nghiệm thu HTTP AUTO/Account FUNCTIONAL_TES
 Gói DATN-KIEN-HANDOVER-V103-FINAL-20261201T104332Z vẫn là evidence vận hành gốc.
 
 Đợt này là đánh giá mới trên 32 ca native: 16 VALIDATION kiểm tra cấu hình đã
-đóng băng và 16 LOCKED TEST, trên HAI NGÀY UTC mới, khác nhau, sau 01/12/2026.
+đóng băng và 16 LOCKED TEST, trong hai khối liên tiếp của cùng một đêm.
 Mỗi tập có account-benign4, account-malicious4, c2-benign4, c2-malicious4.
 Đây không phải yêu cầu thu lại 48 TRAIN. Các ca mới không được đưa ngược vào TRAIN.
 
@@ -33,7 +33,7 @@ sau khi nhìn VALIDATION. Báo cáo phải ghi rõ điều chỉnh này; không 
 hiện tại là model được tune trên VALIDATION độc lập. Các biến thể/thứ tự/nhãn
 đã đăng ký trong protocol.json; không đổi sau khi xem điểm.
 
-32 ca là nghiên cứu lab nhỏ trên một endpoint, hai ngày đánh giá mới. Không
+32 ca là nghiên cứu lab nhỏ trên một endpoint trong cùng một phiên đánh giá. Không
 khẳng định tổng quát hóa sang máy khác, không có CI dân số đáng tin hay quyền
 production. Model/deployment/automation flags của artifact gốc vẫn false.
 
@@ -49,12 +49,10 @@ Windows11: host preflight chỉ đọc + actor HTTP curl.exe native.
 Wazuh/Suricata: giữ logging/forwarding và đường quan sát mạng hiện có.
 Không cần VM thứ năm; không yêu cầu GPU.
 
-Mỗi ca dành một bucket5phút, grace60giây và xác nhận transport. Capture bắt đầu
-ở bucket+380giây. Thực tế các ca cách nhau khoảng10phút; dự trù3–4giờ cho16ca
-mỗi ngày gồm transfer/kiểm tra, chưa tính sửa hạ tầng khi có lỗi. Đây là ước
-lượng, không cam kết. Hai đợt phải thuộc hai ngày UTC khác nhau.
-Ở Việt Nam, ngày UTC bắt đầu07:00 và kết thúc06:59:59 hôm sau. Chọn giờ ban ngày
-để dễ quản lý; không đổi giờ hệ điều hành để qua kiểm tra ngày.
+Mỗi ca dùng bucket 5 phút. Ở nhịp 10 phút/ca, 32 ca mất khoảng 5 giờ 20 phút.
+Dự trù 6–8 giờ gồm kiểm tra, chuyển evidence, freeze và đóng gói. Nếu bắt đầu
+lúc 21:00 ngày 01/12 thì dự kiến xong 03:00–05:00 ngày 02/12, giờ Việt Nam.
+Hạn phiên áp dụng cho việc thu. Có thể tính điểm và đóng gói sau hạn.
 
 Kiên tự thực hiện hết VALIDATION -> freeze -> TEST -> check -> bundle, rồi gửi
 MỘT gói cuối. Không cần gửi từng run hay chờ Thịnh phê duyệt điểm VALIDATION.
@@ -66,8 +64,8 @@ và đóng gói hiện trạng. Không reset ledger, không mở TEST lần hai.
 SOC-AI, Bash, user đang sở hữu private bundle:
 
   umask 077
-  export LAB_TAG='evaluation-v1.0.0'
-  export LAB_CODE="$HOME/datn-evaluation-v1.0.0"
+  export LAB_TAG='evaluation-v1.1.0'
+  export LAB_CODE="$HOME/datn-evaluation-v1.1.0"
   test ! -e "$LAB_CODE" || { echo 'Dùng checkout mới hoặc kiểm đúng tag hiện có'; exit 1; }
   git clone --branch "$LAB_TAG" --depth 1 https://github.com/lethinhlord/Repo.git "$LAB_CODE" || exit 1
   cd "$LAB_CODE" || exit 1
@@ -100,7 +98,7 @@ LƯU Ý THƯ MỤC: plan cần workspace hoàn toàn rỗng. Hai file operator t
 thư mục tạm bên ngoài trước khi plan, theo bước3. Không chạy plan ở LAB_ROOT,
 repo, HOME hay registry. Không cat service.json/token/endpoint key vào chat/log.
 
-Trên Kali clone cùng tag vào "$HOME/datn-evaluation-v1.0.0" bằng lệnh git như trên.
+Trên Kali clone cùng tag vào "$HOME/datn-evaluation-v1.1.0" bằng lệnh git như trên.
 Tạo "$HOME/datn-eval-inbox" và "$HOME/datn-eval-out". Dùng interpreter Kali đã có
 impacket của lab, kiểm TRƯỚC khi start ca:
 
@@ -112,9 +110,9 @@ user lab bình thường, không cần root cho actor SMB. Không chạy actor �
 
 Windows clone cùng tag bằng Git đang có của lab vào thư mục riêng, ví dụ:
 
-  git clone --branch evaluation-v1.0.0 --depth 1 https://github.com/lethinhlord/Repo.git C:\DATN-evaluation-v1.0.0
-  git -C C:\DATN-evaluation-v1.0.0 status --short
-  git -C C:\DATN-evaluation-v1.0.0 rev-parse HEAD
+  git clone --branch evaluation-v1.1.0 --depth 1 https://github.com/lethinhlord/Repo.git C:\DATN-evaluation-v1.1.0
+  git -C C:\DATN-evaluation-v1.1.0 status --short
+  git -C C:\DATN-evaluation-v1.1.0 rev-parse HEAD
   New-Item -ItemType Directory -Path C:\DATN-eval-inbox,C:\DATN-eval-out -ErrorAction Stop
 
 Nếu thư mục đã tồn tại, kiểm nó; không ghi đè hay xóa receipt cũ. Toàn bộ CODE
@@ -136,19 +134,18 @@ watchdog/heartbeat, Wazuh, Suricata và Forwarder chạy. Service ở SHADOW.
 Pause n8n là để model không nhìn TEST sớm; SHADOW riêng nó vẫn có thể tính score
 nếu gọi tick. Tool sẽ chặn nếu audit có DECISION mới kể từ lúc đăng ký protocol.
 
-Chọn hai ngày UTC mới còn có thể chạy, ví dụ02/12 và03/12/2026 nếu chưa qua.
-Không sao chép các ngày ví dụ khi đã quá hạn. Đọc mục4 về baseline trước nếu
-snapshot hiện tại không còn đủ hạn/thiếu history cả ba account và curl.exe.
+Đăng ký một phiên mới trước ca đầu, ghi hạn thu có múi giờ. Ví dụ cho đêm
+01/12 là 07:00 sáng ngày 02/12 giờ Việt Nam. Nếu đã có ca từ lịch cũ, giữ
+ledger và evidence riêng. Chỉ dùng ca mới sau khi đăng ký cho đợt một đêm.
 
 Chuyển operator chuẩn bị ra ngoài để plan có workspace rỗng:
 
   export EVAL_PREP="${EVAL_ROOT}-preparation"
   mv -- "$EVAL_ROOT" "$EVAL_PREP" || exit 1
-  read -r -p 'Ngày VALIDATION UTC YYYY-MM-DD: ' VALIDATION_DATE
-  read -r -p 'Ngày TEST UTC YYYY-MM-DD, sau VALIDATION: ' TEST_DATE
+  read -r -p 'Hạn capture, ví dụ 2026-12-02T07:00:00+07:00: ' SESSION_END
   read -r -p 'Windows data-plane IP đúng sources.yaml: ' WINDOWS_IP
   read -r -p 'Kali HTTP peer IP đúng allowlist: ' PEER_IP
-  bash "$LAB_CODE/docs/lab-evaluation/eval.sh" plan --validation-date "$VALIDATION_DATE" --test-date "$TEST_DATE" --windows-ip "$WINDOWS_IP" --peer-ip "$PEER_IP" || exit 1
+  bash "$LAB_CODE/docs/lab-evaluation/eval.sh" plan --overnight-until "$SESSION_END" --windows-ip "$WINDOWS_IP" --peer-ip "$PEER_IP" || exit 1
   cp -a -- "$EVAL_PREP/operator" "$EVAL_ROOT/" || exit 1
   mkdir -p "$EVAL_ROOT/inbox"
   sha256sum "$EVAL_ROOT/protocol.json" > "$EVAL_ROOT/operator/protocol.sha256"
@@ -157,22 +154,22 @@ Giữ EVAL_PREP, protocol.json và ledger. Không chạy plan lần nữa sau kh
 đầu ca. Đổi source/tool/policy/ngưỡng/nhãn/ngày tạo experiment khác, không được
 lấy điểm TEST đã xem rồi chạy lại để thay kết quả.
 
-Ngày2 dùng LẠI LAB_CODE, LAB_ROOT, EVAL_ROOT, EVAL_REGISTRY, EVAL_IMAGE chính xác.
+Sang khối TEST dùng lại LAB_CODE, LAB_ROOT, EVAL_ROOT, EVAL_REGISTRY, EVAL_IMAGE chính xác.
 Đặt lại các biến bằng đường dẫn đã ghi riêng nếu mở terminal mới. Không plan mới.
 Các lệnh phải chạy lần lượt, không mở hai eval.sh song song.
 
-4. BASELINE: KIỂM TRƯỚC MỖI NGÀY; CHỈ LÀM MỚI KHI THỰC SỰ CẦN
+4. BASELINE: KIỂM TRƯỚC PHIÊN; CHỈ LÀM MỚI KHI THỰC SỰ CẦN
 
 Giữ baseline còn hạn nếu đã có đủ history: cả datn_lab01/02/03 đăng nhập hợp lệ
 từ đúng Kali source và curl.exe Windows tới đúng peer:8081. Không thêm history
 tấn công vào baseline. doctor kiểm raw capture SHA và xây lại history để đối chiếu.
 Baseline cần còn tối thiểu900giây trước start, gồm chờ bucket tương lai và
-deadline capture; thực tế nên đủ4giờ cho cả phiên.
+deadline capture. Kiểm valid_until để baseline bao phủ giờ kết thúc dự kiến.
 
-Baseline có hạn24giờ: nếu phiên hôm sau vượt hạn thì làm mới theo quy trình sau,
+Baseline có hạn24giờ: nếu phiên sắp chạy vượt hạn thì làm mới theo quy trình sau,
 không sửa valid_until/captured_at, không tăng TTL để vượt gate. Đây là làm mới
 history bằng benign native, không train lại, không đổi chính sách sau VALIDATION.
-Áp dụng cùng quy tắc enrollment cho hai ngày, không bổ sung history dựa vào ca
+Áp dụng cùng quy tắc enrollment cho cả hai khối, không bổ sung history dựa vào ca
 false positive/TEST. Mỗi case giữ đúng snapshot/capture đã dùng khi quan sát.
 
 4A. Thu capture benign riêng, theo phần5–6 của Kiên - AutoResponse.txt cùng tag:
@@ -187,11 +184,12 @@ false positive/TEST. Mỗi case giữ đúng snapshot/capture đã dùng khi qua
 
 Ví dụ đăng nhập benign trên Kali trong capture, mật khẩu chỉ nhập tương tác:
 
-  PYTHONPATH="$HOME/datn-evaluation-v1.0.0/docs/lab-evaluation" "$KALI_PYTHON" - <<'PY'
-import getpass
+  read -r -p 'Hostname Windows enrolled: ' BASELINE_HOST
+  read -r -p 'Windows data-plane IP enrolled: ' BASELINE_IP
+  "$KALI_PYTHON" - "$BASELINE_HOST" "$BASELINE_IP" <<'PY'
+import getpass, sys
 from impacket.smbconnection import SMBConnection
-host=input('Hostname Windows enrolled: ').strip()
-ip=input('Windows data-plane IP enrolled: ').strip()
+host, ip = sys.argv[1:]
 for user in ('datn_lab01','datn_lab02','datn_lab03'):
     client=SMBConnection(host,ip,sess_port=445,timeout=4)
     try:
@@ -240,7 +238,7 @@ trước khi up, khi mọi lease vẫn đã đóng; không xóa old state hoặc
 Nếu không qua, ghi nguyên lỗi và xử lý nguồn; không nới kiểm tra. Tất cả start
 chọn bucket kế tiếp còn>=90giây, tách bucket khởi động và benign enrollment.
 
-5. PEER VÀ HOST PREFLIGHT TRƯỚC MỖI NGÀY
+5. PEER VÀ HOST PREFLIGHT TRƯỚC PHIÊN
 
 Kali: ưu tiên giữ HTTP peer đã chạy trong nghiệm thu. Ghi đường dẫn access log
 thật vào ghi chú. Nếu chưa chạy, mở terminal RIÊNG, giữ terminal này suốt phiên:
@@ -248,7 +246,7 @@ thật vào ghi chú. Nếu chưa chạy, mở terminal RIÊNG, giữ terminal n
   read -r -p 'Kali private peer IP đã enroll: ' PEER_IP
   read -r -p 'Windows data-plane IP đã enroll: ' WINDOWS_IP
   export PEER_LOG="$HOME/datn-eval-out/peer-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
-  python3 "$HOME/datn-evaluation-v1.0.0/docs/lab-response/traffic/lab_http_server.py" --bind "$PEER_IP" --port 8081 --allow-client "$WINDOWS_IP" --log "$PEER_LOG"
+  python3 "$HOME/datn-evaluation-v1.1.0/docs/lab-response/traffic/lab_http_server.py" --bind "$PEER_IP" --port 8081 --allow-client "$WINDOWS_IP" --log "$PEER_LOG"
 
 Không kill listener hiện có để đổi port. Log phải có native source_ip, run_nonce,
 sequence1..8, method, received_bytes, sent_bytes và HTTPstatus. Giữ toàn bộ log.
@@ -258,7 +256,7 @@ Các TCP probe từ Windows tới peer trong bucket có thể thêm connection, 
 
 Windows: mở PowerShell64-bit Administrator, đọc policy, KHÔNG chỉnh policy:
 
-  $Repo='C:\DATN-evaluation-v1.0.0'
+  $Repo='C:\DATN-evaluation-v1.1.0'
   $HostReport=Join-Path 'C:\DATN-eval-out' ('host-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')+'.json')
   & "$Repo\docs\lab-evaluation\Test-EvaluationHost.ps1" -OutputPath $HostReport
   Get-FileHash -LiteralPath $HostReport -Algorithm SHA256
@@ -284,7 +282,7 @@ gán flag COMPLETE bằng tay. Ghi bản doctor vào operator để bàn giao.
 
 6. MỖI CA: START -> NATIVE ACTOR -> TRANSFER -> CAPTURE
 
-Lặp toàn bộ mục6 cho16slot V01..V16 ngày1 và T01..T16 ngày2. Thứ tự đã random
+Lặp toàn bộ mục6 cho V01..V16 trước, sau freeze tiếp tục T01..T16. Thứ tự đã random
 và bị khóa. Không chạy Account/HTTP đồng thời, không đổi slot theo điểm model.
 
 6A. SOC chọn slot tiếp theo:
@@ -309,7 +307,7 @@ Không gửi schedule.csv/protocol labels vào API inference để thay native e
 
 6B. ACCOUNT trên Kali:
 
-  export KALI_REPO="$HOME/datn-evaluation-v1.0.0"
+  export KALI_REPO="$HOME/datn-evaluation-v1.1.0"
   read -r -p 'NONCE từ SOC: ' NONCE
   read -r -p 'SHA256 từ SOC: ' FROZEN_SHA
   sha256sum "$HOME/datn-eval-inbox/$NONCE.json"
@@ -325,7 +323,7 @@ spray3account x2fail rồi success. Tất cả chỉ trên user lab được ph�
 
 6C. HTTP trên Windows PowerShell64-bit:
 
-  $Repo='C:\DATN-evaluation-v1.0.0'
+  $Repo='C:\DATN-evaluation-v1.1.0'
   $Nonce=Read-Host 'NONCE từ SOC'
   $FrozenSha=Read-Host 'SHA256 từ SOC'
   Get-FileHash -LiteralPath "C:\DATN-eval-inbox\$Nonce.json" -Algorithm SHA256
@@ -373,7 +371,7 @@ SQLite chỉ dọn sau khi case đã lưu bền; lỗi thì giữ .snapshot-work
 Chạy status/next rồi sang slot kế. Không chạy lại actor nếu case đã terminal,
 kể cả quality PARTIAL hoặc model sau đó dự đoán sai.
 
-7. NGÀY1 VALIDATION -> FREEZE; NGÀY2 TEST -> MỞ MỘT LẦN
+7. VALIDATION → FREEZE → LOCKED TEST TRONG CÙNG PHIÊN
 
 Sau đủ16slot V, SOC:
 
@@ -387,9 +385,9 @@ không tự tăng threshold hoặc nới guard theo điểm. FROZEN.json ràng b
 report/hash và các case VALIDATION; không bắt đầu bất cứ actor T nào trước freeze.
 Nếu phần mềm/tính toàn vẹn sai thì dừng để sửa thiết kế, không báo PASS số liệu.
 
-Ngày2 UTC đúng registered_days.locked_test: giữ model/policy/code, n8n inactive,
-SHADOW và các service thu log/heartbeat. Làm host-check mới và doctor; nếu baseline
-hết hạn, chỉ renew benign theo mục4, cùng enrollment rule, giữ raw/state cũ.
+Sau khi freeze và check thành công, có thể bắt đầu T01 ở bucket kế tiếp.
+Giữ SHADOW, n8n inactive và các dịch vụ thu log/heartbeat hoạt động. Chạy doctor.
+Dùng lại host-check còn hạn. Nếu baseline hết hạn, xử lý theo mục 4.
 Lặp mục6 cho T01..T16. Tuyệt đối không dùng model/score để xem TEST từng ca.
 
 Khi đã ghi nhận đủ16slot T, SOC:
@@ -426,7 +424,7 @@ Transfer receipt thật, lưu stdout/stderr và peer/native log nếu có. SOC:
   bash "$LAB_CODE/docs/lab-evaluation/eval.sh" start --slot "$SLOT"
 
 Tối đa2attempt/slot; attempt2 chỉ được phép sau receipt actor thất bại, nonce
-mới, bucket mới, CÙNG params/nhãn, vẫn đúng ngàyUTC đã đăng ký. Giữ evidence
+mới, bucket mới, CÙNG params/nhãn, vẫn trong thời gian phiên đã đăng ký. Giữ evidence
 attempt1. Nếu attempt2 cũng completed=false, ghi actor-failed tương tự: slot
 terminal UNAVAILABLE. Không coi đây là16run VALID hoàn chỉnh nếu có slot lỗi.
 Nếu actor không khởi động đủ để viết receipt, không tự bịa receipt; giữ log
@@ -503,8 +501,8 @@ Sau khi đã TEST xong/đóng gói: giữ service SHADOW. Có thể bật lại 
 minh AUTO. Chờ pending/due backlog được xử lý, giữ lease và guard như AutoResponse.
 Không xóa model/TRAIN/state/Forwarder checkpoint/Windows journal/G7/raw evidence.
 
-Kiên gửi một tin bàn giao: tag+commit evaluation, imageID, experimentID, hai
-ngàyUTC, sốcase từngnhóm, sốattempt lỗi/OOD/PARTIAL/UNAVAILABLE, SHA archive và
+Kiên gửi một tin bàn giao: tag+commit evaluation, imageID, experimentID, giờ bắt đầu, freeze và kết thúc có múi giờ,
+ sốcase từngnhóm, sốattempt lỗi/OOD/PARTIAL/UNAVAILABLE, SHA archive và
 đường dẫn gói. Nếu có blocking failure, ghi chính xác stage/error thay vì PASS.
 
 11. THỊNH DÙNG GÓI ĐỂ VIẾT PHẦN ĐÁNH GIÁ
@@ -519,7 +517,7 @@ không quan sát được. Không chọn bỏ một ca chỉ vì làm kết qu�
 
 Đưa case study native response đã nghiệm thu vào bảng vận hành riêng với nguồn
 timestamp và giới hạn đủ/thiếu effect. Nêu TIUNKNOWN, Account human approval,
-một máy/hai ngày và sample nhỏ. Nếu kết quả không đạt kỳ vọng, kết luận đúng
+một máy/một phiên và cỡ mẫu nhỏ. Khả năng lặp lại qua ngày cần dữ liệu ngày khác. Nếu kết quả không đạt kỳ vọng, kết luận đúng
 phạm vi; không chỉnh TEST để đạt con số. Hệ thống có bằng chứng chạy đúng không
 đồng nghĩa đã chứng minh chất lượng mọi môi trường hoặc đã hoàn tất mọi mục
 tiêu nghiên cứu trong đề cương.

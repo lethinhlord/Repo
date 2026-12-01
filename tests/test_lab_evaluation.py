@@ -92,6 +92,145 @@ def test_registry_detects_truncated_tail(protocol, tmp_path):
         Registry(tmp_path / "ledger", protocol)
 
 
+def overnight(private, **overrides):
+    arguments = dict(
+        validation_date=None,
+        test_date=None,
+        windows_ip="10.20.0.10",
+        peer_ip="10.40.0.10",
+        now=datetime(2026, 12, 1, 13, tzinfo=UTC),
+        overnight_until="2026-12-02T07:00:00+07:00",
+    )
+    return common.make_protocol(private, **(arguments | overrides))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"overnight_until": "2026-12-02T07:00:00"},
+        {"overnight_until": "2026-12-01T12:00:00Z"},
+        {"validation_date": "2026-12-02", "test_date": "2026-12-03"},
+    ],
+)
+def test_overnight_rejects_ambiguous_or_elapsed_calendar(protocol, tmp_path, options):
+    with pytest.raises(ValueError):
+        overnight(tmp_path / "private", **options)
+
+
+def test_overnight_checks_entire_window_and_freeze_boundaries(protocol, tmp_path):
+    plan = overnight(tmp_path / "private")
+    now, end = (common.instant(plan[k]) for k in ("created_at", "session_end"))
+    assert common.utc(end).startswith("2026-12-02T00:00:00")
+    assert "registered_days" not in plan
+    for role in ("validation", "locked_test"):
+        assert Counter(
+            (r["family"], r["label"]) for r in plan["rows"] if r["role"] == role
+        ) == dict.fromkeys(common.STRATA, 4)
+    common.check_bucket(plan, "validation", now + 300)
+    common.check_bucket(plan, "locked_test", end - 480, frozen_at=common.utc(now + 600))
+    for role, bucket, freeze in (
+        ("validation", now - 300, None),
+        ("validation", end - 479, None),
+        ("locked_test", now + 600, None),
+        ("locked_test", now + 600, common.utc(now + 601)),
+    ):
+        with pytest.raises(ValueError):
+            common.check_bucket(plan, role, bucket, frozen_at=freeze)
+
+
+def test_overnight_cli_can_start_test_immediately_after_freeze(
+    protocol, tmp_path, monkeypatch, capsys
+):
+    import time
+
+    from lab_evaluation import __main__ as cli
+
+    root = tmp_path / "assessment"
+    args = ["--workspace", str(root), "--registry", str(tmp_path / "ledger")]
+    private = tmp_path / "private"
+    monkeypatch.setattr(
+        cli,
+        "make_protocol",
+        lambda unused, *a, **kw: common.make_protocol(
+            private, *a, **kw, now=datetime(2026, 12, 1, 13, tzinfo=UTC)
+        ),
+    )
+    main(
+        args
+        + [
+            "plan",
+            "--overnight-until",
+            "2026-12-02T07:00:00+07:00",
+            "--windows-ip",
+            "10.20.0.10",
+            "--peer-ip",
+            "10.40.0.10",
+        ]
+    )
+    capsys.readouterr()
+    main(args + ["next"])
+    assert "session_end_utc" in json.loads(capsys.readouterr().out)
+    plan = common.load(root / "protocol.json")
+    ledger = Registry(tmp_path / "ledger", plan)
+    with pytest.raises(ValueError, match="freeze"):
+        main(args + ["start", "--slot", "T01"])
+    freeze_time = common.instant("2026-12-01T17:00:00Z")
+    monkeypatch.setattr(time, "time", lambda: freeze_time + 1)
+    monkeypatch.setattr(cli, "utc", lambda value=freeze_time: common.utc(value))
+    monkeypatch.setattr("lab_evaluation.capture.doctor", lambda *args: {})
+    monkeypatch.setattr(cli, "collection_environment", lambda protocol: None)
+    monkeypatch.setattr(benchmark, "Predictor", lambda engine: None)
+    for row in plan["rows"]:
+        if row["role"] != "validation":
+            continue
+        path = root / "cases" / row["slot"] / "case.json"
+        common.save(
+            path,
+            {
+                "slot": row["slot"],
+                "opaque_id": row["opaque_id"],
+                "actor": {"completed": False},
+                "terminal_actor_failure": True,
+            },
+        )
+        ledger.put(
+            "CASE:" + row["slot"],
+            {"path": str(path.relative_to(root)), "sha256": common.file_hash(path)},
+        )
+    main(args + ["validate"])
+    main(args + ["freeze"])
+    main(args + ["start", "--slot", "T01"])
+    spec = cli.current_spec(root, ledger, "T01")
+    assert spec["bucket_start"] == freeze_time + 300
+    for index, row in enumerate(r for r in plan["rows"] if r["role"] == "locked_test"):
+        path = root / "cases" / row["slot"] / "case.json"
+        common.save(
+            path,
+            {
+                "slot": row["slot"],
+                "opaque_id": row["opaque_id"],
+                "actor": {"completed": True},
+                "terminal_capture_failure": True,
+                "bucket_start": spec["bucket_start"] + index * 600,
+            },
+        )
+        ledger.put(
+            "CASE:" + row["slot"],
+            {"path": str(path.relative_to(root)), "sha256": common.file_hash(path)},
+        )
+    main(args + ["test", "--open-locked-test-once"])
+    report = common.load(root / "results/locked_test.json")
+    assert report["observation_bucket_dates_utc"] == ["2026-12-01"]
+    assert report["validation_frozen_at"] == common.utc(freeze_time)
+    assert report["uncertainty"] == "SMALL_SINGLE_HOST_ONE_SESSION_NO_BETWEEN_DAY_ASSESSMENT"
+    with pytest.raises(sqlite3.IntegrityError):
+        main(args + ["test", "--open-locked-test-once"])
+    assert (
+        common.load(root / "results/validation.json")["collection_design"]
+        == "SINGLE_SESSION_SEQUENTIAL_HOLDOUT"
+    )
+
+
 def test_registry_event_kind_is_bound_to_consumed_opening(protocol, tmp_path):
     registry = Registry(tmp_path / "ledger", protocol, create=True)
     registry.put("TEST_RESERVED", {})
