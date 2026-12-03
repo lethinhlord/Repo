@@ -33,10 +33,39 @@
         "resource": "message",
         "operation": "sendMessage",
         "chatId": "CONFIGURE_PRIVATE_SOC_CHAT_ID",
-        "text": "={{ $json.body.delivery_mode === 'EVIDENCE_REPLAY' ? 'KIỂM THỬ PHÁT LẠI' : 'SOC Lab' }} · {{ ['Cần người trực xem xét', 'Đã cấp tác vụ, đang chờ thực thi', 'Executor xác nhận đã áp dụng', 'Executor xác nhận đã hoàn tác', 'Thực thi lỗi, cần kiểm tra máy đích', 'Hoàn tác lỗi, cần kiểm tra máy đích', 'Đã kết thúc, không thay đổi trạng thái máy đích'][['REVIEW_REQUIRED', 'QUEUED', 'APPLIED', 'ROLLED_BACK', 'FAILED', 'ROLLBACK_FAILED', 'NO_MUTATION'].indexOf($json.body.status)] }}\nSự cố {{ $json.body.incident_id }}\nTác vụ {{ $json.body.operation_id || 'Chưa cấp' }}\n{{ $json.body.authority === 'AI_AUTO_LAB' ? 'Tự động trong lab' : ($json.body.authority === 'HUMAN_APPROVED' ? 'Người vận hành phê duyệt' : 'Chờ người vận hành') }}\nLoại tác vụ {{ $json.body.action || 'Chưa xác định' }}\nThời điểm ghi nhận {{ $json.body.recorded_at_utc }}\nMã thông báo {{ $json.body.event_key }}",
+        "text": "={{ $json.body.delivery_mode === 'EVIDENCE_REPLAY' ? 'KIỂM THỬ PHÁT LẠI' : 'SOC Lab' }} · {{ ['Cần người trực xem xét', 'Đã cấp tác vụ, đang chờ thực thi', 'Executor xác nhận đã áp dụng', 'Executor xác nhận đã hoàn tác', 'Thực thi lỗi, cần kiểm tra máy đích', 'Hoàn tác lỗi, cần kiểm tra máy đích', 'Đã kết thúc, không thay đổi trạng thái máy đích'][['REVIEW_REQUIRED', 'QUEUED', 'APPLIED', 'ROLLED_BACK', 'FAILED', 'ROLLBACK_FAILED', 'NO_MUTATION'].indexOf($json.body.status)] }}\nSự cố {{ $json.body.incident_id }}\nTác vụ {{ $json.body.operation_id || 'Chưa cấp' }}\n{{ $json.body.authority === 'AI_AUTO_LAB' ? 'Tự động trong lab' : ($json.body.authority === 'HUMAN_APPROVED' ? 'Người vận hành phê duyệt' : 'Chờ người vận hành') }}\nCách xử lý {{ $json.body.action === 'block_ip' ? 'Chặn kết nối đích bằng Windows Firewall' : ($json.body.action === 'disable_account' ? 'Vô hiệu hóa tài khoản Windows theo quyết định' : ($json.body.action === 'quarantine_host' ? 'Cô lập máy trạm theo phạm vi đã cấu hình' : 'Chưa cấp tác vụ xử lý')) }}\nThời điểm ghi nhận {{ $json.body.recorded_at_utc }}\nMã thông báo {{ $json.body.event_key }}",
         "additionalFields": {
           "appendAttribution": false,
           "parse_mode": "HTML"
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "={{ $json.body.status === 'REVIEW_REQUIRED' ? 'Xem xét' : ($json.body.status === 'QUEUED' ? 'Xem tác vụ' : ($json.body.status === 'APPLIED' ? 'Xem áp dụng' : ($json.body.status === 'ROLLED_BACK' ? 'Xem hoàn tác' : 'Xem kết quả'))) }}",
+                    "additionalFields": {
+                      "callback_data": "datn:status"
+                    }
+                  },
+                  {
+                    "text": "Hồ sơ sự cố",
+                    "additionalFields": {
+                      "callback_data": "datn:incident"
+                    }
+                  },
+                  {
+                    "text": "Nhật ký",
+                    "additionalFields": {
+                      "callback_data": "datn:logs"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
         }
       }
     },
@@ -51,7 +80,7 @@
       ],
       "parameters": {
         "respondWith": "json",
-        "responseBody": "={\"ok\":{{ ($json.message_id || ($json.result && $json.result.message_id)) > 0 }},\"message_id\":{{ $json.message_id || ($json.result && $json.result.message_id) || 0 }}}",
+        "responseBody": "={\"ok\":{{ ($json.message_id || ($json.result && $json.result.message_id)) > 0 && !!(($json.chat && $json.chat.id) || ($json.result && $json.result.chat && $json.result.chat.id)) }},\"message_id\":{{ $json.message_id || ($json.result && $json.result.message_id) || 0 }},\"chat_id\":{{ ($json.chat && $json.chat.id) || ($json.result && $json.result.chat && $json.result.chat.id) || 0 }}}",
         "options": {}
       }
     }

@@ -1,5 +1,7 @@
 # Thông báo Telegram cho ca phản ứng trong lab
 
+Xem [hướng dẫn triển khai, nút tra cứu và chụp đủ năm vị trí](KIEN-SOC-AI-TELEGRAM.md) trước khi import workflow. Bot xử lý nút bằng long polling. Để xem chi tiết, phải ghép `message_id` và `chat_id` trả từ n8n với cùng hàng đợi và SQLite.
+
 Workflow `DATN Lab Live Response` được giữ nguyên theo bản nghiệm thu. Relay đọc các bản ghi đã commit trong `audit`, `jobs` và `receipts` của bộ điều khiển. Hàng đợi nằm trong một tệp SQLite riêng. Workflow thông báo nhận dữ liệu qua webhook đã xác thực và gửi vào nhóm SOC riêng. Telegram chỉ phục vụ thông báo. Phê duyệt Account vẫn thực hiện bằng công cụ vận hành của SOC-AI.
 
 | Trạng thái | Nguồn của tin nhắn |
@@ -14,7 +16,7 @@ Biên nhận `APPLIED` cho thấy Executor ghi đã áp dụng. Để kết lu�
 
 1. Dùng bot [DATN SOC Notifications](https://t.me/datn_soc_notifications_bot) đã tạo. Thêm bot vào nhóm Telegram riêng của đội trực và cấp quyền gửi tin. Chủ bot lấy token trong BotFather và nhập trực tiếp vào Telegram API credential của n8n trên SOC-AI. Giữ token ngoài source, báo cáo và tệp workflow.
 2. Mở n8n và import `n8n-telegram.json` dưới dạng workflow mới. Trong **Receive controller status**, chọn Header Auth với tên `X-SOC-Notify-Key`. Giá trị là chuỗi bí mật riêng cho webhook nghe trên loopback. Có thể tạo tệp bằng `umask 077` rồi `openssl rand -hex 32 > notify-header.key` trong thư mục cấu hình riêng. Chọn giá trị tương ứng trong n8n Credentials.
-3. Trong **Send status to SOC**, chọn Telegram credential và điền Chat ID của nhóm đích. Chọn **Return Telegram confirmation** để trả JSON gồm `ok` và `message_id`. Publish workflow. Dùng Production URL `http://127.0.0.1:5678/webhook/datn-response-notify` từ cùng SOC-AI khi n8n publish cổng 5678 chỉ trên loopback.
+3. Trong **Send status to SOC**, chọn Telegram credential và điền Chat ID của nhóm đích. **Return Telegram confirmation** trả JSON gồm `ok`, `message_id` và `chat_id`. Publish workflow. Dùng Production URL `http://127.0.0.1:5678/webhook/datn-response-notify` từ cùng SOC-AI khi n8n publish cổng 5678 chỉ trên loopback.
 4. Dùng Python 3.11 trở lên. Chạy relay dưới tài khoản được phép đọc SQLite của bộ điều khiển. Với bản đang chạy WAL, giữ cùng thư mục cơ sở dữ liệu và các sidecar SQLite gốc. Đặt hàng đợi và tệp khóa trong thư mục có quyền hạn chế. Khởi tạo hàng đợi live một lần trước ca mới.
 
 Nếu nhóm chưa biết Chat ID, gửi `/datn_chatid@datn_soc_notifications_bot` trong đúng nhóm sau khi thêm bot. Chạy đoạn sau trên SOC-AI để lấy ID của nhóm duy nhất vừa gửi lệnh. Token được nhập ẩn. Gói này chỉ dùng bot để gửi tin và dùng `getUpdates` ở bước cấu hình.

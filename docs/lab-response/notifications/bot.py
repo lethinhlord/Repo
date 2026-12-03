@@ -1,0 +1,510 @@
+"""Serve read-only incident views and record operator coordination in Telegram."""
+
+import argparse
+import json
+import math
+import os
+import re
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+from contextlib import closing
+from datetime import UTC, datetime
+from html import escape
+from pathlib import Path
+
+from relay import INCIDENT, OPERATION, NoRedirect, open_source
+
+from evidence import EVENT_KINDS, related_logs, representative, summary
+
+STATUSES = {
+    "REVIEW_REQUIRED": "Cần xem xét",
+    "QUEUED": "Đã cấp tác vụ",
+    "PREPARED": "Executor đang chuẩn bị",
+    "APPLIED": "Executor báo đã áp dụng",
+    "ROLLED_BACK": "Executor báo đã hoàn tác",
+    "FAILED": "Thực thi lỗi",
+    "ROLLBACK_FAILED": "Hoàn tác lỗi",
+    "NO_MUTATION": "Kết thúc, máy đích không thay đổi",
+}
+ACTIONS = {
+    "block_ip": "Chặn kết nối tới địa chỉ đích bằng Windows Firewall",
+    "disable_account": "Vô hiệu hóa tài khoản Windows đã được xác minh",
+    "quarantine_host": "Áp dụng cô lập máy trạm theo phạm vi của bộ điều khiển",
+}
+ANALYSTS = {"kien": "Kiên", "thinh": "Thịnh"}
+AUTHORITY = {"AI_AUTO_LAB": "Tự động trong lab", "HUMAN_APPROVED": "Người vận hành phê duyệt"}
+SOURCE = {
+    "sysmon": "Sysmon", "windows_security": "Windows Security",
+    "suricata": "Suricata", "suricata-eve": "Suricata EVE", "wazuh": "Wazuh",
+}
+TELEMETRY_FIELDS = {
+    "c2": (
+        ("outbound_connection_count", "Kết nối đi"),
+        ("http_transaction_count", "Giao dịch HTTP"),
+        ("suricata_alert_count", "Cảnh báo Suricata"),
+    ),
+    "account": (
+        ("failed_login_count", "Đăng nhập thất bại"),
+        ("successful_login_count", "Đăng nhập thành công"),
+        ("unique_target_account_count", "Số tài khoản đích"),
+    ),
+}
+CALLBACK = re.compile(
+    r"datn:(status|incident|logs|ai|human|kien|thinh|done|confirm|cancel|raw\d{1,3})"
+    r"(?::([1-9]\d{0,13}))?"
+)
+PAGE_SIZE = 5
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS routing (
+    chat INTEGER NOT NULL, incident TEXT NOT NULL, state TEXT NOT NULL,
+    assignee INTEGER, role TEXT, decided_at TEXT NOT NULL,
+    PRIMARY KEY (chat, incident)
+);
+CREATE TABLE IF NOT EXISTS routing_audit (
+    chat INTEGER NOT NULL, incident TEXT NOT NULL, state TEXT NOT NULL, actor INTEGER NOT NULL,
+    assignee INTEGER, at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS poll_state (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
+"""
+
+
+def now():
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def iso_timestamp(value):
+    if not isinstance(value, str):
+        return "chưa có"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return "chưa có"
+    return parsed.astimezone(UTC).isoformat(timespec="seconds") if parsed.tzinfo else "chưa có"
+
+
+def number(value, high):
+    return type(value) in (float, int) and 0 <= value <= high and math.isfinite(value)
+
+
+def fmt_score(value):
+    return f"{value:.4f}" if number(value, 1) else "chưa có"
+
+
+def sources(values):
+    return ", ".join(SOURCE[value] for value in values if value in SOURCE) or "chưa có"
+
+
+class TelegramError(OSError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"Telegram HTTP {code}")
+
+
+def telegram(token):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def call(method, data):
+        try:
+            request = urllib.request.Request(
+                f"https://api.telegram.org/bot{token}/{method}",
+                data=json.dumps(data).encode(),
+                headers={"Content-Type": "application/json"}, method="POST",
+            )
+            with opener.open(request, timeout=18) as response:
+                payload = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise TelegramError(error.code) from None
+        except (OSError, ValueError):
+            raise TelegramError(0) from None
+        if payload.get("ok") is not True:
+            raise TelegramError(payload.get("error_code", 0))
+        return payload["result"]
+
+    return call
+
+
+def lookup(streams, chat, message):
+    matches = []
+    for queue, source in streams:
+        try:
+            with closing(open_source(queue)) as db:
+                rows = db.execute(
+                    "SELECT payload FROM outbox WHERE chat_id=? AND message_id=? LIMIT 2",
+                    (chat, message),
+                ).fetchall()
+        except sqlite3.OperationalError as error:
+            if "no such column: chat_id" in str(error):
+                continue
+            raise
+        matches.extend((json.loads(row["payload"]), source) for row in rows)
+    return matches[0] if len(matches) == 1 else None
+
+
+def read_case(source, event):
+    incident_id = event["incident_id"]
+    operation = event.get("operation_id")
+    if not INCIDENT.fullmatch(incident_id) or (operation and not OPERATION.fullmatch(operation)):
+        raise ValueError("invalid recorded references")
+    with closing(open_source(source)) as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT body,decision FROM incidents WHERE id=?", (incident_id,)
+        ).fetchone()
+        record = json.loads(row["body"]) if row else {}
+        decision = json.loads(row["decision"]) if row and row["decision"] else {}
+        job = None
+        if operation:
+            job = db.execute("SELECT id,body,status FROM jobs WHERE id=?", (operation,)).fetchone()
+        elif decision.get("operation_id"):
+            job = db.execute(
+                "SELECT id,body,status FROM jobs WHERE id=?", (decision["operation_id"],)
+            ).fetchone()
+        if event["status"] == "REVIEW_REQUIRED" and not job:
+            job = db.execute(
+                "SELECT id,body,status FROM jobs WHERE json_extract(body,'$.incident_id')=? "
+                "ORDER BY rowid DESC LIMIT 1", (incident_id,),
+            ).fetchone()
+        job_doc = json.loads(job["body"]) if job else {}
+        if job and job_doc.get("incident_id") != incident_id:
+            job, job_doc = None, {}
+        receipts = []
+        if job:
+            receipts = db.execute(
+                "SELECT id,body FROM receipts WHERE operation=? ORDER BY id DESC LIMIT 12",
+                (job["id"],),
+            ).fetchall()
+    return record, decision, job, job_doc, list(reversed(receipts))
+
+
+def context(record, decision):
+    observation = record.get("incident", {})
+    families = {"c2": "HTTP C2", "account": "Tài khoản Windows"}
+    family = families.get(decision.get("family"), "chưa có")
+    severity = observation.get("base_severity")
+    execution = str(decision.get("n8n_execution_id") or "")
+    quality = observation.get("observation_quality")
+    refs = observation.get("raw_refs") or []
+    fields = observation.get("features") or {}
+    counters = [
+        f"{label}: {value:g}"
+        for key, label in TELEMETRY_FIELDS.get(decision.get("family"), ())
+        if number(value := fields.get(key), 10_000_000)
+    ]
+    lines = ["", "Đánh giá", f"Họ sự cố · {family}", f"Risk · {fmt_score(decision.get('risk'))}"]
+    if number(decision.get("probability_malicious"), 1):
+        lines.append(f"Xác suất · {fmt_score(decision['probability_malicious'])}")
+    if number(severity, 15):
+        lines.append(f"Severity nguồn · {severity:g}/15")
+    if quality in ("COMPLETE", "PARTIAL"):
+        lines.append(f"Chất lượng quan sát · {quality}")
+    if decision.get("threat_intelligence") == "UNKNOWN":
+        lines.append("Threat Intelligence · UNKNOWN")
+    lines.extend(["", "Dữ liệu thu thập"])
+    if execution.isdecimal():
+        lines.append(f"Execution n8n · {execution}")
+    if decision.get("observed_sources"):
+        lines.append(f"Nguồn quan sát · {sources(decision['observed_sources'])}")
+    if observation.get("evidence_sources"):
+        lines.append(f"Nguồn lưu · {sources(observation['evidence_sources'])}")
+    lines.append(f"Tham chiếu nhật ký · {len(refs) if isinstance(refs, list) else 0}")
+    start = iso_timestamp(observation.get("start_time"))
+    end = iso_timestamp(observation.get("end_time"))
+    if start != "chưa có" and end != "chưa có":
+        lines.append(f"Cửa sổ UTC\n{start}\n{end}")
+    if counters:
+        lines.append("Tín hiệu thu được  " + " · ".join(counters))
+    return lines
+
+
+def log_lines(event, receipts):
+    result = []
+    if event.get("log_table") in ("audit", "receipts") and type(event.get("log_row_id")) is int:
+        result.append(f"Mốc nguồn  {event['log_table']} #{event['log_row_id']}")
+    for row in receipts:
+        body = json.loads(row["body"])
+        label = STATUSES.get(body.get("status"))
+        if label:
+            result.append(f"#{row['id']}  {iso_timestamp(body.get('observed_at'))}  {label}")
+    return result or ["Chưa có biên nhận Executor cho tác vụ này."]
+
+
+def buttons(anchor, *rows):
+    return {
+        "inline_keyboard": [
+            [{"text": label, "callback_data": f"datn:{action}:{anchor}"} for label, action in row]
+            for row in rows
+        ]
+    }
+
+
+def evidence_layout(command, anchor, record, source, cfg):
+    live_db = getattr(cfg, "log_source", {}).get(source.resolve())
+    try:
+        total, reached, entries = related_logs(live_db, record)
+    except sqlite3.OperationalError:
+        return "Nhật ký nguồn\nKho live.sqlite3 tạm thời không đọc được.", [], []
+    if reached is None:
+        return "Nhật ký nguồn\nChưa cấu hình live.sqlite3 cho kho hồ sơ này.", [], []
+    coverage = f"Đối chiếu được {len(entries)}/{total} tham chiếu của sự cố."
+    if reached < total:
+        coverage += f" Đã tra {reached} tham chiếu Wazuh trong kho nguồn."
+    if not entries:
+        return f"Nhật ký nguồn\n{coverage}", [], []
+    pages = (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE
+    if command.startswith("raw"):
+        page = min(int(command[3:]), pages - 1)
+        section = f"Nhật ký nguồn · {page + 1}/{pages}\n{coverage}"
+        navigation = []
+        if page:
+            navigation.append(("Trang trước", f"raw{page - 1}"))
+        if page + 1 < pages:
+            navigation.append(("Trang tiếp", f"raw{page + 1}"))
+        page_entries = entries[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        return section, page_entries, [navigation] if navigation else []
+    section = f"Nhật ký nguồn\n{coverage}\n{summary(entries)}"
+    return section, representative(entries), [[("Mở các dòng log", "raw0")]]
+
+
+def route_options(event, record, decision, job, floor, ai_floor):
+    risk = decision.get("risk")
+    if (
+        event.get("delivery_mode") == "EVIDENCE_REPLAY" or job
+        or event["status"] != "REVIEW_REQUIRED" or not number(risk, 1) or risk < floor
+        or decision.get("development_prediction") != 1
+    ):
+        return False, False
+    end = iso_timestamp(record.get("incident", {}).get("end_time"))
+    if end == "chưa có" or not -5 <= time.time() - datetime.fromisoformat(end).timestamp() <= 600:
+        return False, False
+    blockers = set(decision.get("reasons") or []) - {"lab_shadow"}
+    ai = decision.get("family") == "c2" and risk >= ai_floor and not blockers
+    return True, ai
+
+
+def route_current(db, chat, case_id):
+    return db.execute(
+        "SELECT state,assignee,role,decided_at FROM routing WHERE chat=? AND incident=?",
+        (chat, case_id),
+    ).fetchone()
+
+
+def route_transition(db, chat, case_id, command, actor, roster, can_human, can_ai, anchor):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        prior = route_current(db, chat, case_id)
+        if command == "confirm":
+            if not prior or prior[0] != "HUMAN_ASSIGNED" or prior[1] != actor:
+                return "Chỉ người trực đang được giao mới xác nhận được.", None
+            state, assignee, role = "HUMAN_COMPLETED", prior[1], prior[2]
+        elif prior:
+            return "Ca đã được định tuyến. Mở Hồ sơ sự cố để xem trạng thái.", None
+        elif command == "human" and can_human:
+            menu = [[(ANALYSTS[key], key) for key in roster], [("Quay lại", "cancel")]]
+            return "Chọn người trực nhận ca.", buttons(anchor, *menu)
+        elif command == "ai" and can_ai:
+            state, assignee, role = "AI_REQUESTED", None, None
+        elif command in roster and can_human:
+            state, assignee, role = "HUMAN_ASSIGNED", roster[command], command
+        else:
+            return "Ca hiện chưa đủ điều kiện, đã hết hạn hoặc đã có tác vụ.", None
+        at = now()
+        db.execute(
+            "INSERT INTO routing VALUES (?,?,?,?,?,?) ON CONFLICT(chat,incident) DO UPDATE SET "
+            "state=excluded.state,assignee=excluded.assignee,role=excluded.role,"
+            "decided_at=excluded.decided_at", (chat, case_id, state, assignee, role, at),
+        )
+        db.execute(
+            "INSERT INTO routing_audit VALUES (?,?,?,?,?,?)",
+            (chat, case_id, state, actor, assignee, at),
+        )
+    if state == "AI_REQUESTED":
+        return "Đã ghi đề nghị chuyển cho AI. Chờ chính sách và biên nhận của SOC-AI.", None
+    if state == "HUMAN_COMPLETED":
+        return f"{ANALYSTS[role]} đã xác nhận hoàn thành phiên xử lý thủ công.", None
+    return (
+        f"Đã phê duyệt cho người trực: {ANALYSTS[role]}.",
+        buttons(anchor, [("Xác nhận hoàn thành", "done")]),
+    )
+
+
+def handle(call, cfg, db, update):
+    callback = update.get("callback_query")
+    if not callback:
+        return
+    message = callback.get("message") or {}
+    chat = message.get("chat", {}).get("id")
+    actor = callback.get("from", {}).get("id")
+    match = CALLBACK.fullmatch(callback.get("data") or "")
+    acknowledge = {"callback_query_id": callback["id"]}
+    if not match or chat not in cfg.chat_id or actor not in cfg.roster.values():
+        call("answerCallbackQuery", {**acknowledge, "text": "Tài khoản chưa được phép tra cứu."})
+        return
+    command, anchor = match.groups()
+    anchor = int(anchor) if anchor else message.get("message_id")
+    resolved = lookup(cfg.stream, chat, anchor)
+    if not resolved:
+        call("answerCallbackQuery", {**acknowledge, "text": "Chưa đối chiếu được bản tin gốc."})
+        return
+    event, source = resolved
+    record, decision, job, job_doc, receipts = read_case(source, event)
+    can_human, can_ai = route_options(event, record, decision, job, cfg.review_floor, cfg.ai_floor)
+    routing = route_current(db, chat, event["incident_id"])
+    markup = None
+    excerpts = []
+    rich_details = command in ("status", "incident", "logs", "cancel") or command.startswith("raw")
+    if rich_details:
+        status = STATUSES.get(event["status"], "Chưa xác định")
+        action = ACTIONS.get(event.get("action") or job_doc.get("action"), "Chưa cấp tác vụ")
+        lines = ["Diễn biến", f"Mốc thông báo · {status}", f"Cách xử lý · {action}"]
+        if event.get("operation_id"):
+            lines.append("Mã tác vụ  " + event["operation_id"])
+        if event.get("authority") in AUTHORITY:
+            lines.append("Thẩm quyền  " + AUTHORITY[event["authority"]])
+        if job:
+            lines.append("Trạng thái trong kho điều khiển  " + job["status"])
+        if command in ("incident", "cancel", "logs"):
+            lines.extend(context(record, decision))
+        if command == "logs":
+            lines.extend(["", "Nhật ký bộ điều khiển (UTC)", *log_lines(event, receipts)])
+        controls = []
+        if command in ("incident", "logs") or command.startswith("raw"):
+            section, excerpts, controls = evidence_layout(command, anchor, record, source, cfg)
+            lines.extend(["", section])
+        if routing:
+            route_status = {
+                "AI_REQUESTED": "Đã ghi đề nghị AI, chờ bộ điều khiển",
+                "HUMAN_ASSIGNED": f"Đang xử lý thủ công · {ANALYSTS.get(routing[2], 'người trực')}",
+                "HUMAN_COMPLETED": "Người trực đã xác nhận hoàn thành",
+            }
+            lines.append("Điều phối  " + route_status[routing[0]])
+            if routing[0] == "HUMAN_ASSIGNED" and routing[1] == actor:
+                controls.append([("Xác nhận hoàn thành", "done")])
+        elif command in ("incident", "cancel") and can_human:
+            routing_controls = [("Phê duyệt cho người trực", "human")]
+            if can_ai:
+                routing_controls.insert(0, ("Đề nghị AI xử lý", "ai"))
+            controls.extend([[control] for control in routing_controls])
+        if controls:
+            markup = buttons(anchor, *controls)
+        details = "\n".join(lines)
+    elif command == "done":
+        if routing and routing[0] == "HUMAN_ASSIGNED" and routing[1] == actor:
+            details = "Xác nhận đã hoàn thành phần xử lý và ghi bằng chứng trong hồ sơ SOC?"
+            markup = buttons(
+                anchor, [("Hoàn thành phiên phản ứng", "confirm"), ("Quay lại", "cancel")]
+            )
+        else:
+            details = "Chỉ người trực đang được giao mới xác nhận được."
+    else:
+        details, markup = route_transition(
+            db, chat, event["incident_id"], command, actor, cfg.roster, can_human, can_ai, anchor
+        )
+    try:
+        call("answerCallbackQuery", acknowledge)
+    except TelegramError as error:
+        if error.code != 400:
+            raise
+    prefix = "KIỂM THỬ PHÁT LẠI" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC Lab"
+    reply = {
+        "chat_id": chat, "text": f"{prefix} · {event['incident_id']}\n\n{details}",
+        "reply_parameters": {"message_id": anchor, "allow_sending_without_reply": True},
+        "protect_content": True,
+    }
+    if markup:
+        reply["reply_markup"] = markup
+    if rich_details:
+        headings = {"Diễn biến", "Đánh giá", "Dữ liệu thu thập", "Nhật ký bộ điều khiển (UTC)"}
+        lines = [
+            f"<b>{escape(line)}</b>" if line in headings or line.startswith("Nhật ký nguồn")
+            else escape(line) for line in details.splitlines()
+        ]
+        if excerpts:
+            lines.extend(
+                f"\n<b>{escape(EVENT_KINDS.get(kind, 'Sự kiện khác'))}</b>\n"
+                f"<pre>{escape(line)}</pre>"
+                for kind, line in excerpts
+            )
+        title = {
+            "status": "Trạng thái sự cố", "incident": "Hồ sơ sự cố", "logs": "Nhật ký sự cố",
+            "cancel": "Hồ sơ sự cố",
+        }.get(command, "Nhật ký nguồn")
+        header = f"<b>{title}</b>\n<code>{escape(event['incident_id'])}</code> · {prefix}\n\n"
+        reply["text"] = header + "\n".join(lines)
+        reply["parse_mode"] = "HTML"
+    if command in cfg.roster and details.startswith("Đã phê duyệt cho người trực:"):
+        label = ANALYSTS[command]
+        index = reply["text"].rindex(label)
+        reply["entities"] = [{
+            "type": "text_link",
+            "offset": len(reply["text"][:index].encode("utf-16-le")) // 2,
+            "length": len(label.encode("utf-16-le")) // 2,
+            "url": f"tg://user?id={cfg.roster[command]}",
+        }]
+    call("sendMessage", reply)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--token-file", type=Path, required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--chat-id", type=int, required=True, action="append")
+    parser.add_argument("--kien-id", type=int, required=True)
+    parser.add_argument("--thinh-id", type=int, required=True)
+    parser.add_argument("--review-floor", type=float, default=0.60)
+    parser.add_argument("--ai-floor", type=float, default=0.65)
+    parser.add_argument("--stream", nargs=2, action="append", type=Path, required=True,
+                        metavar=("OUTBOX", "CONTROL_DB"))
+    parser.add_argument("--log-source", nargs=2, action="append", type=Path, default=[],
+                        metavar=("CONTROL_DB", "LIVE_DB"))
+    cfg = parser.parse_args()
+    if not 0 <= cfg.review_floor <= cfg.ai_floor <= 1:
+        parser.error("review and AI floors must be ordered within 0..1")
+    if min(cfg.kien_id, cfg.thinh_id) <= 0 or cfg.kien_id == cfg.thinh_id:
+        parser.error("each analyst needs a unique positive Telegram user ID")
+    if any(not path.is_file() for stream in cfg.stream for path in stream):
+        parser.error("each stream needs an existing outbox and controller database")
+    control_paths = {control.resolve() for _, control in cfg.stream}
+    if any(control.resolve() not in control_paths or not live.is_file()
+           for control, live in cfg.log_source):
+        parser.error("each log source needs a configured control database and existing live DB")
+    if cfg.state.resolve() in {path.resolve() for stream in cfg.stream + cfg.log_source
+                               for path in stream}:
+        parser.error("bot state must be distinct from the source databases")
+    cfg.roster = {"kien": cfg.kien_id, "thinh": cfg.thinh_id}
+    cfg.log_source = {control.resolve(): live for control, live in cfg.log_source}
+    token = cfg.token_file.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"\d{7,16}:[A-Za-z0-9_-]{25,}", token):
+        parser.error("invalid Telegram token format")
+    os.umask(0o077)
+    call = telegram(token)
+    with closing(sqlite3.connect(cfg.state)) as db:
+        db.executescript(SCHEMA)
+        db.execute("INSERT OR IGNORE INTO poll_state VALUES (1,0)")
+        db.commit()
+        offset = db.execute("SELECT offset FROM poll_state WHERE id=1").fetchone()[0]
+        while True:
+            try:
+                updates = call(
+                    "getUpdates", {"allowed_updates": ["callback_query"], "timeout": 10,
+                                   "offset": offset}
+                )
+                for update in updates:
+                    try:
+                        handle(call, cfg, db, update)
+                    except TelegramError as error:
+                        if error.code not in (400, 403):
+                            raise
+                        print(f"Telegram callback discarded after HTTP {error.code}", flush=True)
+                    offset = max(offset, update["update_id"] + 1)
+                    with db:
+                        db.execute("UPDATE poll_state SET offset=? WHERE id=1", (offset,))
+            except (TelegramError, sqlite3.OperationalError) as error:
+                detail = f"HTTP {error.code}" if isinstance(error, TelegramError) else "SQLite busy"
+                print(f"Callback retry after {detail}", flush=True)
+                time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

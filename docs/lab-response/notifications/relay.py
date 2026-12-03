@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (
     key TEXT PRIMARY KEY, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-    due REAL NOT NULL DEFAULT 0, message_id INTEGER
+    due REAL NOT NULL DEFAULT 0, message_id INTEGER, chat_id INTEGER
 );
 """
 
@@ -53,11 +53,14 @@ def event(incident, operation, authority, status, at, action=None):
 def audit_event(row):
     body = json.loads(row["body"])
     if row["event"] == "DECISION":
+        family = body.get("family")
+        needs_review = (
+            family == "account" and "account_requires_operator_approval" in body.get("reasons", [])
+        ) or (family == "c2" and body.get("disposition") == "ASSISTED")
         if (
-            body.get("family") == "account"
-            and body.get("disposition") == "ASSISTED"
+            body.get("disposition") == "ASSISTED"
             and body.get("development_prediction") == 1
-            and "account_requires_operator_approval" in body.get("reasons", [])
+            and needs_review
         ):
             return event(body.get("incident_id"), None, None, "REVIEW_REQUIRED", row["at"])
         return None
@@ -94,6 +97,17 @@ def open_source(path):
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA query_only=ON")
     return connection
+
+
+def prepare_queue(store):
+    store.executescript(SCHEMA)
+    with store:
+        store.execute("BEGIN IMMEDIATE")
+        if "chat_id" not in {column[1] for column in store.execute("PRAGMA table_info(outbox)")}:
+            store.execute("ALTER TABLE outbox ADD COLUMN chat_id INTEGER")
+        store.execute(
+            "CREATE INDEX IF NOT EXISTS outbox_telegram_message ON outbox(chat_id, message_id)"
+        )
 
 
 def read_new(source, store, *, skip_history=False, replay_incident=None):
@@ -137,6 +151,9 @@ def read_new(source, store, *, skip_history=False, replay_incident=None):
                 transform = receipt_event
             for row in rows:
                 payload = transform(row)
+                if payload:
+                    payload["log_table"] = stream
+                    payload["log_row_id"] = row["id"]
                 if payload and replay_incident:
                     if payload["incident_id"] != replay_incident:
                         payload = None
@@ -196,7 +213,10 @@ def sender(url, secret):
         message_id = ack.get("message_id")
         if ack.get("ok") is not True or type(message_id) is not int or message_id <= 0:
             raise ValueError("missing Telegram send confirmation")
-        return message_id
+        chat_id = ack.get("chat_id")
+        if chat_id is not None and (type(chat_id) is not int or not chat_id):
+            raise ValueError("invalid Telegram chat identity")
+        return message_id, chat_id
 
     return send
 
@@ -220,7 +240,7 @@ def dispatch(store, send, limit=16):
             # Reserve across sends. A crash after provider acceptance can still duplicate once.
             store.execute("UPDATE outbox SET due=? WHERE key=?", (now + 60, key))
         try:
-            message_id = send(payload)
+            message_id, chat_id = send(payload)
         except (OSError, ValueError, AttributeError):
             with store:
                 store.execute(
@@ -229,7 +249,10 @@ def dispatch(store, send, limit=16):
                 )
         else:
             with store:
-                store.execute("UPDATE outbox SET message_id=? WHERE key=?", (message_id, key))
+                store.execute(
+                    "UPDATE outbox SET message_id=?,chat_id=? WHERE key=?",
+                    (message_id, chat_id, key),
+                )
             sent += 1
     return sent
 
@@ -260,7 +283,7 @@ def main():
             parser.error("invalid n8n webhook credential format")
         send = sender(args.url, secret)
     with closing(open_source(args.source)) as source, closing(sqlite3.connect(args.queue)) as store:
-        store.executescript(SCHEMA)
+        prepare_queue(store)
         if args.replay_incident:
             mode = f"delivery-replay:{args.replay_incident}"
         else:
