@@ -59,6 +59,28 @@ python3 relay.py \
 
 Khởi chạy tiến trình thường trực bằng cùng lệnh, bỏ `--start-now --once`. Chỉ chạy một tiến trình relay cho hàng đợi. Giữ hàng đợi khi khởi động lại. Relay chặn gửi lại các mốc đã có `message_id`, giữ thứ tự theo sự cố và thử lại sau lỗi. Nếu Telegram đã nhận tin nhưng kết nối bị ngắt trước khi relay lưu xác nhận, lần thử lại có thể tạo tin trùng với cùng mã thông báo.
 
+Trên Ubuntu có thể chạy relay bằng systemd để tiếp tục gửi sau khi khởi động lại. Cài tệp sau tại `/etc/systemd/system/datn-response-notify.service`, thay tài khoản vận hành và các đường dẫn ví dụ theo VM. Dùng cùng tài khoản và tệp hàng đợi đã khởi tạo ở bước trước.
+
+```ini
+[Unit]
+Description=DATN SOC Telegram notification relay
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/datn-notify/relay.py --source /srv/datn-lab/state/control.sqlite3 --queue /srv/datn-notify/notification-queue.sqlite3 --url http://127.0.0.1:5678/webhook/datn-response-notify --secret-file /srv/datn-notify/notify-header.key
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Chạy `sudo systemctl daemon-reload` rồi `sudo systemctl enable --now datn-response-notify`. Đối chiếu `systemctl status datn-response-notify` và `journalctl -u datn-response-notify`. Nếu dừng gửi tạm thời, dùng `sudo systemctl stop datn-response-notify` và giữ nguyên tệp hàng đợi. Việc này chỉ dừng kênh thông báo.
+
 ## Kiểm chứng
 
 - Chạy `--inspect-only --once` với bản sao SQLite đã kiểm mã băm và một tệp hàng đợi riêng để kiểm đúng người cấp quyền, mã tác vụ và biên nhận của ca đã lưu. Chế độ này chỉ dựng bản tin trong hàng đợi cục bộ.
