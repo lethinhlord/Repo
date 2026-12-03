@@ -1,0 +1,90 @@
+{
+  "name": "DATN Lab Response Notifications",
+  "active": false,
+  "nodes": [
+    {
+      "id": "4fa0d94b-2ce7-4f03-a793-0f342e522ebd",
+      "name": "Receive controller status",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "d06ee70d-873c-4f52-a69e-30a16f9dce19",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "datn-response-notify",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "fb8c911c-2d4c-4df8-a86e-e2f248df62c3",
+      "name": "Send status to SOC",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "CONFIGURE_PRIVATE_SOC_CHAT_ID",
+        "text": "={{ $json.body.delivery_mode === 'EVIDENCE_REPLAY' ? 'KIỂM THỬ PHÁT LẠI' : 'SOC Lab' }} · {{ ['Cần người trực xem xét', 'Đã cấp tác vụ, đang chờ thực thi', 'Executor xác nhận đã áp dụng', 'Executor xác nhận đã hoàn tác', 'Thực thi lỗi, cần kiểm tra máy đích', 'Hoàn tác lỗi, cần kiểm tra máy đích', 'Đã kết thúc, không thay đổi trạng thái máy đích'][['REVIEW_REQUIRED', 'QUEUED', 'APPLIED', 'ROLLED_BACK', 'FAILED', 'ROLLBACK_FAILED', 'NO_MUTATION'].indexOf($json.body.status)] }}\nSự cố {{ $json.body.incident_id }}\nTác vụ {{ $json.body.operation_id || 'Chưa cấp' }}\n{{ $json.body.authority === 'AI_AUTO_LAB' ? 'Tự động trong lab' : ($json.body.authority === 'HUMAN_APPROVED' ? 'Người vận hành phê duyệt' : 'Chờ người vận hành') }}\nLoại tác vụ {{ $json.body.action || 'Chưa xác định' }}\nThời điểm ghi nhận {{ $json.body.recorded_at_utc }}\nMã thông báo {{ $json.body.event_key }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      }
+    },
+    {
+      "id": "2a3e96a5-e780-4f79-b1bc-bc1de153d349",
+      "name": "Return Telegram confirmation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":{{ ($json.message_id || ($json.result && $json.result.message_id)) > 0 }},\"message_id\":{{ $json.message_id || ($json.result && $json.result.message_id) || 0 }}}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Receive controller status": {
+      "main": [
+        [
+          {
+            "node": "Send status to SOC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send status to SOC": {
+      "main": [
+        [
+          {
+            "node": "Return Telegram confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "pinData": {}
+}
