@@ -1,7 +1,9 @@
 import sqlite3
 import unittest
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import bot
 import relay
@@ -10,6 +12,98 @@ from evidence import short_log
 
 
 class TelegramBotTests(unittest.TestCase):
+    def test_next_page_edits_same_telegram_message_and_keeps_buttons(self):
+        calls = []
+
+        def telegram(method, data):
+            calls.append((method, data))
+            return {"message_id": 44, "chat": {"id": -100}}
+
+        with closing(sqlite3.connect(":memory:")) as state:
+            state.executescript(bot.SCHEMA)
+            base = {"chat_id": -100, "parse_mode": "HTML", "protect_content": True,
+                    "reply_parameters": {"message_id": 10}}
+            for page in (1, 2, 1):
+                markup = bot.buttons(10, [("Trang tiếp", "raw1")])
+                bot.show_log_page(telegram, state, -100, 10,
+                                  {**base, "text": f"Trang {page}", "reply_markup": markup})
+            self.assertEqual([m for m, _ in calls],
+                             ["sendMessage", "editMessageText", "editMessageText"])
+            self.assertEqual([d["message_id"] for _, d in calls[1:]], [44, 44])
+            self.assertEqual(calls[1][1]["reply_markup"], markup)
+            self.assertNotIn("reply_parameters", calls[1][1])
+
+    def test_missing_log_view_is_replaced_once(self):
+        calls = []
+
+        def telegram(method, data):
+            calls.append((method, data))
+            if method == "editMessageText" and data["message_id"] == 44:
+                raise bot.TelegramError(400, description="message to edit not found")
+            return {"message_id": 45, "chat": {"id": -100}}
+
+        with closing(sqlite3.connect(":memory:")) as state:
+            state.executescript(bot.SCHEMA)
+            state.execute("INSERT INTO log_views VALUES (-100, 10, 44)")
+            reply = {"chat_id": -100, "parse_mode": "HTML", "text": "Trang 1"}
+            bot.show_log_page(telegram, state, -100, 10, reply)
+            bot.show_log_page(telegram, state, -100, 10, reply)
+            self.assertEqual([m for m, _ in calls],
+                             ["editMessageText", "sendMessage", "editMessageText"])
+            self.assertEqual(calls[2][1]["message_id"], 45)
+
+    def test_title_timestamp_crosses_day_in_vietnam(self):
+        self.assertEqual(
+            bot.local_timestamp("2026-11-30T18:15:24+00:00"),
+            "01/12/2026 01:15:24 UTC+07",
+        )
+
+    def test_archive_uses_manual_completion_time_and_keeps_telegram_receipt(self):
+        with closing(sqlite3.connect(":memory:")) as state:
+            state.executescript(bot.SCHEMA)
+            state.execute(
+                "INSERT INTO routing VALUES (-100,'INC-TEST','HUMAN_COMPLETED',22,'kien',?)",
+                ("2026-11-30T18:15:24+00:00",),
+            )
+            calls = []
+
+            def telegram(method, data):
+                calls.append((method, data))
+                return {"message_id": 50, "chat": {"id": -100}, "document": {"file_id": "txt"}}
+
+            event = {"incident_id": "INC-TEST", "status": "REVIEW_REQUIRED",
+                     "recorded_at_utc": "2026-11-30T18:00:00+00:00"}
+            with (
+                patch.object(bot, "read_case", return_value=({}, {}, None, {}, [])),
+                patch.object(bot, "context", return_value=[]),
+                patch.object(bot, "archive_payload", return_value=[("CASE.txt", b"txt", "sha")])
+                as payload,
+            ):
+                for _ in range(2):
+                    bot.deliver_archive(telegram, SimpleNamespace(), state, -100, 10,
+                                        "HUMAN_COMPLETED", event, Path("controller.sqlite3"))
+                exported = payload.call_args.args[0]
+                self.assertEqual(exported["status"], "HUMAN_COMPLETED")
+                self.assertEqual(exported["recorded_at_utc"], "2026-11-30T18:15:24+00:00")
+                self.assertEqual(payload.call_count, 1)
+            self.assertEqual([m for m, _ in calls], ["sendDocument"])
+            self.assertIn("01/12/2026 01:15:24 UTC+07", calls[0][1]["caption"])
+            stored = state.execute("SELECT message_id FROM archive_parts").fetchone()
+            self.assertEqual(stored, (50,))
+
+    def test_wazuh_flow_id_string_keeps_all_integer_digits(self):
+        kind, line = short_log(
+            {"data": {"event_type": "flow", "flow_id": "18446744073709551615.000000"}},
+            1_760_000_000,
+        )
+        self.assertEqual(kind, "flow")
+        self.assertIn("flow_id=18446744073709551615", line)
+        _, fractional = short_log(
+            {"data": {"event_type": "flow", "flow_id": "2059787695840767.002"}},
+            1_760_000_000,
+        )
+        self.assertNotIn("flow_id", fractional)
+
     def test_log_excerpt_excludes_unapproved_raw_fields(self):
         kind, line = short_log(
             {"full_log": "secret test marker", "rule": {"id": "1234"},

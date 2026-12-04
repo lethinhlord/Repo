@@ -13,7 +13,7 @@ SRC="$HOME/datn-notify-src/docs/lab-response/notifications"
 NOTIFY="$HOME/datn-notify"
 umask 077
 mkdir -p "$NOTIFY"/{bin,state}
-install -m 0600 "$SRC"/relay.py "$SRC"/bot.py "$SRC"/evidence.py "$NOTIFY/bin/"
+install -m 0600 "$SRC"/relay.py "$SRC"/bot.py "$SRC"/evidence.py "$SRC"/case_archive.py "$NOTIFY/bin/"
 test -f "$NOTIFY/state/notify-header.key" || openssl rand -hex 32 > "$NOTIFY/state/notify-header.key"
 ```
 
@@ -128,6 +128,8 @@ Giữ duy nhất một tiến trình `getUpdates` cho bot. Một lần nhấn sa
 
 Khi dùng đúng các snapshot đã đối chiếu, mục **Nhật ký nguồn** của 4043 lấy được 74 dòng Wazuh trong 76 tham chiếu tổng, gồm 8 HTTP và 8 flow. Ca 2398 lấy được 9 dòng Wazuh trong 10 tham chiếu tổng, gồm 8 sự kiện 4625 và 1 sự kiện 4624. Số tham chiếu tổng có thể gồm dữ liệu khác ngoài dòng Wazuh lưu trong `live.sqlite3`. Khi chụp, giữ nguyên số liệu bot trả về.
 
+Mở các dòng log lần đầu để hiện khung xem nhật ký. Các nút **Trang trước** và **Trang tiếp** cập nhật nội dung ngay trong khung này. Tiêu đề bản tin, hồ sơ và tệp dùng định dạng ngày/tháng/năm, giờ:phút:giây theo UTC+07. Thời gian trong các dòng nhật ký giữ UTC.
+
 ## 5. Đọc và sử dụng nút trên Telegram
 
 | Nút hoặc tình huống | Kết quả |
@@ -135,6 +137,7 @@ Khi dùng đúng các snapshot đã đối chiếu, mục **Nhật ký nguồn**
 | **Xem xét / Xem tác vụ / Xem áp dụng / Xem hoàn tác / Xem kết quả** | Mốc của tin đã chọn, phương thức xử lý, mã tác vụ, thẩm quyền và trạng thái hiện tại theo kho điều khiển. |
 | **Hồ sơ sự cố** | Mã sự cố, họ, xác suất, Risk, Severity, chất lượng, Threat Intelligence, nguồn quan sát, nguồn lưu, số liên kết nhật ký, execution n8n, cửa sổ UTC và trạng thái điều phối nếu có. Các chỉ số quan sát gồm HTTP/kết nối/cảnh báo Suricata hoặc số lần xác thực thành công, thất bại và số tài khoản đích, tùy họ sự cố. |
 | **Nhật ký → Mở các dòng log** | Dòng `audit` hoặc `receipts`, tối đa 12 biên nhận cùng tác vụ, và từng đoạn log nguồn đã ghép với hồ sơ. Bản tin nêu số tham chiếu khớp thật. Mỗi trang log gồm 5 dòng UTC và trường định danh: Windows Event ID, EventRecordID, LogonType hoặc Suricata flow_id, cổng, phương thức, mã HTTP, mã rule nếu nguồn có. Các trường còn lại xem trong VM. |
+| **Tệp bằng chứng TXT** | Gửi một bản tổng hợp vào chính cuộc chat, gồm thông số sự cố, audit điều khiển, tác vụ, biên nhận Executor và toàn bộ dòng Wazuh đối chiếu được dưới dạng đã lọc trường. Bot tự gửi sau mốc kết thúc và sau khi người được phân công xác nhận hoàn thành. File dùng UTF-8 và caption có SHA-256 từng phần. |
 | **Phê duyệt cho người trực → Kiên/Thịnh** | Áp dụng với ca live dương cần xem xét, còn hạn và đạt Risk điều phối mặc định 0,60. Ghi ai phân công và ai nhận. Nút xác nhận chỉ có tác dụng với đúng tài khoản đã nhận ca. |
 | **Xác nhận hoàn thành → Hoàn thành phiên phản ứng** | Ghi xác nhận của người được phân công, sau khi họ đã lưu bằng chứng vận hành. Trạng thái này là xác nhận của người trực. |
 | **Đề nghị AI xử lý** | Với C2 còn hạn, Risk mặc định từ 0,65, chưa có tác vụ và không có điều kiện chặn ngoài việc đang ở SHADOW. Nút ghi ý định điều phối. Chính sách và quyền `ARM` vẫn do bộ điều khiển quản lý. |
@@ -142,17 +145,19 @@ Khi dùng đúng các snapshot đã đối chiếu, mục **Nhật ký nguồn**
 
 Bot nhận nút từ đúng nhóm và hai user ID đã khai báo. Bot ghi phân công vào cơ sở dữ liệu riêng, giữ một lựa chọn hiện hành theo ca. Một lần nhấn lặp hoặc một tài khoản khác xác nhận không thay đổi người đã nhận ca. Ca phát lại chỉ dùng tra cứu và chụp ảnh. Quyền phản ứng Account vẫn theo luồng phê duyệt có SID, snapshot và chấp nhận rủi ro khi cần của SOC-AI.
 
+Giữ file `bot.sqlite3` khi khởi động lại. File này ghi nhận phần TXT Telegram đã nhận và con trỏ theo từng cuộc chat. Lần chạy đầu với một hàng đợi cũ sẽ lưu TXT cho các mốc kết thúc đã có trong hàng đợi đó. Khi chụp hai ca, chỉ đưa hai hàng đợi phát lại vào phiên thử. Kiểm tra mỗi ca kết thúc có tệp đính kèm và tên tệp khớp mã sự cố. Log gốc, SID, nội dung tự do và thông tin xác thực lưu trong SOC-AI. Tệp TXT ghi độ phủ thực tế để tra các tham chiếu còn thiếu trên VM.
+
 ## 6. Chụp đủ năm vị trí bôi xám trong báo cáo
 
 Giữ nguyên hồ sơ 4043 và 2398. Dùng các màn hình sau, ưu tiên lịch sử đã lưu. Chụp tách thành nhiều ảnh nếu phải thu nhỏ quá mức mới thấy đủ trường.
 
 | Vị trí Word/PDF | Mở đúng màn hình và giữ đúng chi tiết |
 | --- | --- |
-| **Trang 37, mục 2.24.1, Wazuh** | Wazuh Dashboard → **Agents** → tìm `WIN11-TARGET`, `NET-SENSOR`. Giữ cột tên, trạng thái và thông tin nhận diện nguồn. Với HTTP 4043, dùng ảnh Archives đã lưu hoặc mở bản ghi gốc trên VM. Giữ cùng `flow_id`, cổng nguồn **65401** và loại `http`/`flow` trong hai ảnh nếu cần. Discover có only Alerts thì dùng lại bằng chứng Archives, không chỉnh index để làm ảnh. |
-| **Trang 38, mục 2.24.4, dịch vụ và Executor** | Trên SOC-AI dùng màn hình quản trị Docker đã có → Containers → chọn dịch vụ điều khiển và n8n. Giữ tên container, image và trạng thái. Trên Windows mở **Task Scheduler → Task Scheduler Library**, tìm tác vụ Executor đã cài và giữ tên, trạng thái, lần chạy gần nhất. Tách ảnh Linux/Windows. |
-| **Trang 39, mục 2.25.3, workflow Telegram** | n8n → **Workflows → DATN Lab Response Notifications → Editor**. Chụp canvas đủ 3 node nối nhau. Chụp thêm node **Send status to SOC**, để thấy Resource, Operation và Inline Keyboard. Che Credential, Chat ID và mọi giá trị xác thực. |
-| **Trang 91, mục 3.23, HTTP 4043** | Mở nhóm thử → tìm `INC-FV3-7E7DD214BA6A`. Chụp tin **Tự động trong lab** ở mốc đã áp dụng, cùng mã tác vụ và cách xử lý **Windows Firewall**. Bấm **Nhật ký** để chụp một ảnh riêng có biên nhận UTC cùng mã sự cố. Nếu tin hoàn tác ở màn khác, chụp thêm. |
-| **Trang 91, mục 3.23, Account 2398** | Tìm `INC-FV3-68CCC4E68938`. Chụp tin **Người vận hành phê duyệt**, mã tác vụ và cách xử lý **vô hiệu hóa tài khoản Windows**. Bấm **Hồ sơ sự cố** để giữ Risk, mức Severity, Windows Security và execution 2398. Để minh họa thông báo đẩy, khóa điện thoại trước lúc phát lại. Chụp thông báo trên màn hình khóa riêng, che tên nhóm/người ngoài ca nếu cần. |
+| **Mục 2.24.1, Wazuh** | Wazuh Dashboard → **Agents** → tìm `WIN11-TARGET`, `NET-SENSOR`. Giữ cột tên, trạng thái và thông tin nhận diện nguồn. Với HTTP 4043, dùng ảnh Archives đã lưu hoặc mở bản ghi gốc trên VM. Giữ cùng `flow_id`, cổng nguồn **65401** và loại `http`/`flow` trong hai ảnh nếu cần. Nếu Discover chỉ có Alerts, dùng bằng chứng Archives. |
+| **Mục 2.24.4, dịch vụ và Executor** | Trên SOC-AI dùng màn hình quản trị Docker đã có → Containers → chọn dịch vụ điều khiển và n8n. Giữ tên container, image và trạng thái. Trên Windows mở **Task Scheduler → Task Scheduler Library**, tìm tác vụ Executor đã cài và giữ tên, trạng thái, lần chạy gần nhất. Tách ảnh Linux/Windows. |
+| **Mục 2.25.3, workflow Telegram** | n8n → **Workflows → DATN Lab Response Notifications → Editor**. Chụp canvas đủ 3 node nối nhau. Chụp thêm node **Send status to SOC**, để thấy Resource, Operation và Inline Keyboard. Che Credential, Chat ID và mọi giá trị xác thực. |
+| **Mục 3.23, HTTP 4043** | Mở nhóm thử → tìm `INC-FV3-7E7DD214BA6A`. Chụp tin **Tự động trong lab** cùng giờ UTC+07, mã tác vụ và cách xử lý Windows Firewall. Chụp hồ sơ và trang 2/15 sau khi bấm **Trang tiếp**. Giữ số trang, cổng 65401 và flow_id khi xuất hiện. Chụp thêm tệp TXT có tên ca và SHA-256. |
+| **Mục 3.23, Account 2398** | Tìm `INC-FV3-68CCC4E68938`. Chụp tin **Người vận hành phê duyệt** và ngày giờ. Mở **Hồ sơ sự cố**, giữ Risk, Severity, Windows Security và execution 2398. Chụp riêng trang 2/2 chứa Event ID 4624, nút **Trang trước**, và tệp TXT có mã ca. Nếu cần chứng minh thông báo đẩy, chụp màn hình khóa riêng. |
 
 Chọn ảnh nét, giữ độ rộng thuận tiện để đọc mã, tránh ảnh BotFather hoặc ô credential. Nếu thiếu riêng ảnh thông báo đẩy sau lần gửi đầu, dùng nhóm thử khi đã sẵn sàng chụp và một hàng đợi phát lại mới có tên riêng. Mỗi file mới có chủ đích gửi một bộ tin thử mới.
 

@@ -9,11 +9,12 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
-from contextlib import closing
-from datetime import UTC, datetime
+from contextlib import closing, suppress
+from datetime import UTC, datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
+from case_archive import ARCHIVE_STATES, archive_payload, multipart
 from relay import INCIDENT, OPERATION, NoRedirect, open_source
 
 from evidence import EVENT_KINDS, related_logs, representative, summary
@@ -52,10 +53,11 @@ TELEMETRY_FIELDS = {
     ),
 }
 CALLBACK = re.compile(
-    r"datn:(status|incident|logs|ai|human|kien|thinh|done|confirm|cancel|raw\d{1,3})"
+    r"datn:(status|incident|logs|openlog|archive|ai|human|kien|thinh|done|confirm|cancel|raw\d{1,3})"
     r"(?::([1-9]\d{0,13}))?"
 )
 PAGE_SIZE = 5
+VIETNAM = timezone(timedelta(hours=7))
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS routing (
     chat INTEGER NOT NULL, incident TEXT NOT NULL, state TEXT NOT NULL,
@@ -67,6 +69,24 @@ CREATE TABLE IF NOT EXISTS routing_audit (
     assignee INTEGER, at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS poll_state (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS log_views (
+    chat INTEGER NOT NULL, anchor INTEGER NOT NULL, message_id INTEGER NOT NULL,
+    PRIMARY KEY (chat, anchor)
+);
+CREATE TABLE IF NOT EXISTS archive_cursor (
+    queue TEXT NOT NULL, chat INTEGER NOT NULL, last_message INTEGER NOT NULL,
+    PRIMARY KEY (queue, chat)
+);
+CREATE TABLE IF NOT EXISTS archive_requests (
+    chat INTEGER NOT NULL, anchor INTEGER NOT NULL,
+    reason TEXT NOT NULL, completed INTEGER NOT NULL,
+    PRIMARY KEY (chat, anchor, reason)
+);
+CREATE TABLE IF NOT EXISTS archive_parts (
+    chat INTEGER NOT NULL, anchor INTEGER NOT NULL, reason TEXT NOT NULL, part INTEGER NOT NULL,
+    filename TEXT NOT NULL, content BLOB NOT NULL, digest TEXT NOT NULL, message_id INTEGER,
+    PRIMARY KEY (chat, anchor, reason, part)
+);
 """
 
 
@@ -84,6 +104,14 @@ def iso_timestamp(value):
     return parsed.astimezone(UTC).isoformat(timespec="seconds") if parsed.tzinfo else "chưa có"
 
 
+def local_timestamp(value):
+    utc = iso_timestamp(value)
+    if utc == "chưa có":
+        return "chưa có thời điểm ghi nhận"
+    converted = datetime.fromisoformat(utc).astimezone(VIETNAM)
+    return converted.strftime("%d/%m/%Y %H:%M:%S UTC+07")
+
+
 def number(value, high):
     return type(value) in (float, int) and 0 <= value <= high and math.isfinite(value)
 
@@ -97,8 +125,10 @@ def sources(values):
 
 
 class TelegramError(OSError):
-    def __init__(self, code):
+    def __init__(self, code, *, description=""):
         self.code = code
+        self.unchanged = "message is not modified" in description
+        self.missing_message = "message to edit not found" in description
         super().__init__(f"Telegram HTTP {code}")
 
 
@@ -106,16 +136,23 @@ def telegram(token):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def call(method, data):
+        encoded, content_type = (
+            multipart(data) if method == "sendDocument" else
+            (json.dumps(data).encode(), "application/json")
+        )
         try:
             request = urllib.request.Request(
                 f"https://api.telegram.org/bot{token}/{method}",
-                data=json.dumps(data).encode(),
-                headers={"Content-Type": "application/json"}, method="POST",
+                data=encoded, headers={"Content-Type": content_type}, method="POST",
             )
             with opener.open(request, timeout=18) as response:
                 payload = json.load(response)
         except urllib.error.HTTPError as error:
-            raise TelegramError(error.code) from None
+            description = ""
+            if method == "editMessageText" and error.code == 400:
+                with suppress(OSError, ValueError):
+                    description = json.loads(error.read(4096)).get("description", "").casefold()
+            raise TelegramError(error.code, description=description) from None
         except (OSError, ValueError):
             raise TelegramError(0) from None
         if payload.get("ok") is not True:
@@ -253,8 +290,8 @@ def evidence_layout(command, anchor, record, source, cfg):
     if not entries:
         return f"Nhật ký nguồn\n{coverage}", [], []
     pages = (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE
-    if command.startswith("raw"):
-        page = min(int(command[3:]), pages - 1)
+    if command == "openlog" or command.startswith("raw"):
+        page = 0 if command == "openlog" else min(int(command[3:]), pages - 1)
         section = f"Nhật ký nguồn · {page + 1}/{pages}\n{coverage}"
         navigation = []
         if page:
@@ -264,7 +301,7 @@ def evidence_layout(command, anchor, record, source, cfg):
         page_entries = entries[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
         return section, page_entries, [navigation] if navigation else []
     section = f"Nhật ký nguồn\n{coverage}\n{summary(entries)}"
-    return section, representative(entries), [[("Mở các dòng log", "raw0")]]
+    return section, representative(entries), [[("Mở các dòng log", "openlog")]]
 
 
 def route_options(event, record, decision, job, floor, ai_floor):
@@ -288,6 +325,106 @@ def route_current(db, chat, case_id):
         "SELECT state,assignee,role,decided_at FROM routing WHERE chat=? AND incident=?",
         (chat, case_id),
     ).fetchone()
+
+
+def request_archive(db, chat, anchor, reason):
+    db.execute("INSERT OR IGNORE INTO archive_requests VALUES (?,?,?,0)", (chat, anchor, reason))
+
+
+def deliver_archive(call, cfg, db, chat, anchor, reason, event, source):
+    if reason == "HUMAN_COMPLETED":
+        completion = route_current(db, chat, event["incident_id"])
+        if not completion or completion[0] != reason:
+            raise ValueError("missing confirmed manual response")
+        event = {**event, "status": reason, "recorded_at_utc": completion[3]}
+    where = (chat, anchor, reason)
+    query = "WHERE chat=? AND anchor=? AND reason=?"
+    exists = db.execute(f"SELECT 1 FROM archive_parts {query} LIMIT 1", where).fetchone()
+    if not exists:
+        record, decision, _, _, _ = read_case(source, event)
+        routing = db.execute(
+            "SELECT state,at FROM routing_audit WHERE chat=? AND incident=? ORDER BY rowid",
+            (chat, event["incident_id"]),
+        )
+        live_db = getattr(cfg, "log_source", {}).get(source.resolve())
+        parts = archive_payload(
+            event, source, live_db, record, context(record, decision),
+            [f"{at}  {label}" for label, at in routing],
+            local_timestamp(event["recorded_at_utc"]),
+        )
+        with db:
+            db.executemany(
+                "INSERT OR IGNORE INTO archive_parts VALUES (?,?,?,?,?,?,?,NULL)",
+                [(*where, index, *item) for index, item in enumerate(parts, 1)],
+            )
+    records = db.execute(
+        f"SELECT part,filename,content,digest FROM archive_parts {query} "
+        "AND message_id IS NULL ORDER BY part", where,
+    ).fetchall()
+    for part, filename, content, digest in records:
+        result = call("sendDocument", {
+            "chat_id": chat, "document": (filename, content), "protect_content": True,
+            "caption": (
+                f"Bằng chứng {event['incident_id']} · {local_timestamp(event['recorded_at_utc'])}"
+                f"\nPhần {part} · SHA-256 {digest}"
+            ),
+            "reply_parameters": {"message_id": anchor, "allow_sending_without_reply": True},
+        })
+        message = result.get("message_id")
+        if (
+            type(message) is not int or message <= 0
+            or result.get("chat", {}).get("id") != chat
+            or not result.get("document", {}).get("file_id")
+        ):
+            raise TelegramError(0)
+        with db:
+            db.execute(f"UPDATE archive_parts SET message_id=? {query} AND part=?",
+                       (message, *where, part))
+
+
+def send_pending_archives(call, cfg, db):
+    pending = db.execute(
+        "SELECT chat,anchor,reason FROM archive_requests WHERE completed=0 ORDER BY rowid LIMIT 8"
+    ).fetchall()
+    for chat, anchor, reason in pending:
+        if chat not in cfg.chat_id:
+            continue
+        resolved = lookup(cfg.stream, chat, anchor)
+        if resolved is None:
+            continue
+        event, source = resolved
+        deliver_archive(call, cfg, db, chat, anchor, reason, event, source)
+        with db:
+            db.execute(
+                "UPDATE archive_requests SET completed=1 WHERE chat=? AND anchor=? AND reason=?",
+                (chat, anchor, reason),
+            )
+
+    for queue, source in cfg.stream:
+        for chat in cfg.chat_id:
+            stream = (str(queue.resolve()), chat)
+            cursor = db.execute(
+                "SELECT last_message FROM archive_cursor WHERE queue=? AND chat=?", stream
+            ).fetchone()
+            with closing(open_source(queue)) as original:
+                columns = {column[1] for column in original.execute("PRAGMA table_info(outbox)")}
+                if "chat_id" not in columns:
+                    continue
+                rows = original.execute(
+                    "SELECT message_id,payload FROM outbox WHERE chat_id=? AND message_id>? "
+                    "AND json_extract(payload,'$.status') IN (?, ?, ?, ?) "
+                    "ORDER BY message_id LIMIT 8",
+                    (chat, cursor[0] if cursor else 0, *ARCHIVE_STATES),
+                ).fetchall()
+            for row in rows:
+                anchor = row["message_id"]
+                event = json.loads(row["payload"])
+                deliver_archive(call, cfg, db, chat, anchor, "TERMINAL", event, source)
+                with db:
+                    db.execute(
+                        "INSERT INTO archive_cursor VALUES (?,?,?) ON CONFLICT(queue,chat) "
+                        "DO UPDATE SET last_message=excluded.last_message", (*stream, anchor),
+                    )
 
 
 def route_transition(db, chat, case_id, command, actor, roster, can_human, can_ai, anchor):
@@ -319,6 +456,8 @@ def route_transition(db, chat, case_id, command, actor, roster, can_human, can_a
             "INSERT INTO routing_audit VALUES (?,?,?,?,?,?)",
             (chat, case_id, state, actor, assignee, at),
         )
+        if state == "HUMAN_COMPLETED":
+            request_archive(db, chat, anchor, "HUMAN_COMPLETED")
     if state == "AI_REQUESTED":
         return "Đã ghi đề nghị chuyển cho AI. Chờ chính sách và biên nhận của SOC-AI.", None
     if state == "HUMAN_COMPLETED":
@@ -327,6 +466,32 @@ def route_transition(db, chat, case_id, command, actor, roster, can_human, can_a
         f"Đã phê duyệt cho người trực: {ANALYSTS[role]}.",
         buttons(anchor, [("Xác nhận hoàn thành", "done")]),
     )
+
+
+def show_log_page(call, db, chat, anchor, reply):
+    view = db.execute(
+        "SELECT message_id FROM log_views WHERE chat=? AND anchor=?", (chat, anchor)
+    ).fetchone()
+    if view:
+        edit = {key: reply[key] for key in ("chat_id", "text", "parse_mode")}
+        edit["message_id"] = view[0]
+        edit["reply_markup"] = reply.get("reply_markup", {"inline_keyboard": []})
+        try:
+            call("editMessageText", edit)
+        except TelegramError as error:
+            if error.unchanged:
+                return
+            if not error.missing_message:
+                raise
+            with db:
+                db.execute("DELETE FROM log_views WHERE chat=? AND anchor=?", (chat, anchor))
+        else:
+            return
+    sent = call("sendMessage", reply)
+    if type(sent.get("message_id")) is not int or sent.get("chat", {}).get("id") != chat:
+        raise TelegramError(0)
+    with db:
+        db.execute("INSERT INTO log_views VALUES (?,?,?)", (chat, anchor, sent["message_id"]))
 
 
 def handle(call, cfg, db, update):
@@ -353,7 +518,8 @@ def handle(call, cfg, db, update):
     routing = route_current(db, chat, event["incident_id"])
     markup = None
     excerpts = []
-    rich_details = command in ("status", "incident", "logs", "cancel") or command.startswith("raw")
+    log_page = command == "openlog" or command.startswith("raw")
+    rich_details = command in ("status", "incident", "logs", "cancel") or log_page
     if rich_details:
         status = STATUSES.get(event["status"], "Chưa xác định")
         action = ACTIONS.get(event.get("action") or job_doc.get("action"), "Chưa cấp tác vụ")
@@ -369,9 +535,10 @@ def handle(call, cfg, db, update):
         if command == "logs":
             lines.extend(["", "Nhật ký bộ điều khiển (UTC)", *log_lines(event, receipts)])
         controls = []
-        if command in ("incident", "logs") or command.startswith("raw"):
+        if command in ("incident", "logs") or log_page:
             section, excerpts, controls = evidence_layout(command, anchor, record, source, cfg)
             lines.extend(["", section])
+            controls.append([("Tệp bằng chứng TXT", "archive")])
         if routing:
             route_status = {
                 "AI_REQUESTED": "Đã ghi đề nghị AI, chờ bộ điều khiển",
@@ -389,6 +556,21 @@ def handle(call, cfg, db, update):
         if controls:
             markup = buttons(anchor, *controls)
         details = "\n".join(lines)
+    elif command == "archive":
+        reason = "TERMINAL" if event["status"] in ARCHIVE_STATES else "REQUESTED"
+        saved = db.execute(
+            "SELECT min(message_id) FROM archive_parts WHERE chat=? AND anchor=? AND reason=? "
+            "HAVING count(*) > 0 AND count(*) = count(message_id)", (chat, anchor, reason),
+        ).fetchone()
+        if saved:
+            call("answerCallbackQuery", {
+                **acknowledge, "text": "Tệp TXT đã được lưu dưới bản tin gốc.",
+            })
+            return
+        with db:
+            request_archive(db, chat, anchor, reason)
+        call("answerCallbackQuery", {**acknowledge, "text": "Bot sẽ gửi tệp TXT dưới bản tin gốc."})
+        return
     elif command == "done":
         if routing and routing[0] == "HUMAN_ASSIGNED" and routing[1] == actor:
             details = "Xác nhận đã hoàn thành phần xử lý và ghi bằng chứng trong hồ sơ SOC?"
@@ -407,8 +589,12 @@ def handle(call, cfg, db, update):
         if error.code != 400:
             raise
     prefix = "KIỂM THỬ PHÁT LẠI" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC Lab"
+    title_time = local_timestamp(event["recorded_at_utc"])
+    if not rich_details:
+        title_time = local_timestamp(now())
     reply = {
-        "chat_id": chat, "text": f"{prefix} · {event['incident_id']}\n\n{details}",
+        "chat_id": chat,
+        "text": f"Điều phối sự cố · {title_time}\n{prefix} · {event['incident_id']}\n\n{details}",
         "reply_parameters": {"message_id": anchor, "allow_sending_without_reply": True},
         "protect_content": True,
     }
@@ -430,7 +616,10 @@ def handle(call, cfg, db, update):
             "status": "Trạng thái sự cố", "incident": "Hồ sơ sự cố", "logs": "Nhật ký sự cố",
             "cancel": "Hồ sơ sự cố",
         }.get(command, "Nhật ký nguồn")
-        header = f"<b>{title}</b>\n<code>{escape(event['incident_id'])}</code> · {prefix}\n\n"
+        header = (
+            f"<b>{title} · {title_time}</b>\n"
+            f"<code>{escape(event['incident_id'])}</code> · {prefix}\n\n"
+        )
         reply["text"] = header + "\n".join(lines)
         reply["parse_mode"] = "HTML"
     if command in cfg.roster and details.startswith("Đã phê duyệt cho người trực:"):
@@ -442,7 +631,10 @@ def handle(call, cfg, db, update):
             "length": len(label.encode("utf-16-le")) // 2,
             "url": f"tg://user?id={cfg.roster[command]}",
         }]
-    call("sendMessage", reply)
+    if log_page:
+        show_log_page(call, db, chat, anchor, reply)
+    else:
+        call("sendMessage", reply)
 
 
 def main():
@@ -487,7 +679,7 @@ def main():
         while True:
             try:
                 updates = call(
-                    "getUpdates", {"allowed_updates": ["callback_query"], "timeout": 10,
+                    "getUpdates", {"allowed_updates": ["callback_query"], "timeout": 5,
                                    "offset": offset}
                 )
                 for update in updates:
@@ -500,6 +692,7 @@ def main():
                     offset = max(offset, update["update_id"] + 1)
                     with db:
                         db.execute("UPDATE poll_state SET offset=? WHERE id=1", (offset,))
+                send_pending_archives(call, cfg, db)
             except (TelegramError, sqlite3.OperationalError) as error:
                 detail = f"HTTP {error.code}" if isinstance(error, TelegramError) else "SQLite busy"
                 print(f"Callback retry after {detail}", flush=True)

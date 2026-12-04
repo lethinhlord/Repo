@@ -12,6 +12,8 @@ Workflow `DATN Lab Live Response` được giữ nguyên theo bản nghiệm thu
 
 Biên nhận `APPLIED` cho thấy Executor ghi đã áp dụng. Để kết luận về tác động lên dịch vụ cần đối chiếu phép thử phía máy đích hoặc máy đối chứng. Relay bỏ các tác vụ `FUNCTIONAL_TEST`. Tin nhắn dùng các trường mã sự cố, mã tác vụ, loại tác vụ và thời điểm ghi nhận, không chuyển nhật ký gốc hay thông tin xác thực.
 
+Nút **Trang trước** và **Trang tiếp** cập nhật cùng tin nhắn nhật ký. Tiêu đề dùng `dd/MM/yyyy HH:mm:ss UTC+07`, còn các dòng nhật ký giữ giờ UTC. Bot lưu hồ sơ có trường nhật ký đã chọn dưới dạng `.txt` sau mốc kết thúc và khi người trực xác nhận hoàn thành. Mỗi phần có SHA-256 và ghi độ phủ tham chiếu. Duy trì `bot.sqlite3` khi nâng cấp để tiếp tục phiên tra cứu và ghi nhận tệp đã gửi.
+
 ## Cấu hình trên SOC-AI
 
 1. Dùng bot [DATN SOC Notifications](https://t.me/datn_soc_notifications_bot) đã tạo. Thêm bot vào nhóm Telegram riêng của đội trực và cấp quyền gửi tin. Chủ bot lấy token trong BotFather và nhập trực tiếp vào Telegram API credential của n8n trên SOC-AI. Giữ token ngoài source, báo cáo và tệp workflow.

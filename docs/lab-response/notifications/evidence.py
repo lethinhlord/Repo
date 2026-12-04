@@ -34,6 +34,13 @@ def known_token(value, choices):
     return value if isinstance(value, str) and value in choices else None
 
 
+def flow_identifier(value):
+    # Some Wazuh decoders serialize an integral EVE flow ID with a decimal suffix.
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}\.0+", value):
+        value = value.partition(".")[0]
+    return decimal(value)
+
+
 def short_log(raw, event_time):
     data = raw.get("data") or {}
     win = data.get("win") or {}
@@ -54,7 +61,7 @@ def short_log(raw, event_time):
         http = data.get("http") or {}
         sid = (data.get("alert") or {}).get("signature_id")
         fields = {
-            "flow_id": decimal(data.get("flow_id")),
+            "flow_id": flow_identifier(data.get("flow_id")),
             "src_port": decimal(data.get("src_port"), 5),
             "dest_port": decimal(data.get("dest_port"), 5),
             "method": known_token(http.get("http_method"), ("GET", "POST", "HEAD", "PUT",
@@ -68,7 +75,7 @@ def short_log(raw, event_time):
     return kind, f"{stamp}\n{present or 'Không có trường nguồn nằm trong danh sách hiển thị'}"
 
 
-def related_logs(raw_db, record):
+def related_logs(raw_db, record, *, limit=REF_LIMIT):
     refs = record.get("incident", {}).get("raw_refs") or []
     alert_ids = list(dict.fromkeys(
         ref.removeprefix("wazuh-alert:") for ref in refs
@@ -78,10 +85,11 @@ def related_logs(raw_db, record):
     entries = []
     if not raw_db:
         return len(refs), None, entries
+    requested = len(alert_ids) if limit is None else min(len(alert_ids), limit)
     with closing(open_source(raw_db)) as db:
         db.execute("BEGIN")
-        for start in range(0, min(len(alert_ids), REF_LIMIT), 100):
-            keys = alert_ids[start:min(start + 100, REF_LIMIT)]
+        for start in range(0, requested, 100):
+            keys = alert_ids[start:min(start + 100, requested)]
             placeholders = ",".join("?" for _ in keys)
             for row in db.execute(
                 f"SELECT raw_json,event_at,received_at FROM raw_events "
@@ -91,7 +99,7 @@ def related_logs(raw_db, record):
                 kind, line = short_log(json.loads(row["raw_json"]), at)
                 entries.append((at, kind, line))
     entries.sort()
-    return len(refs), min(len(alert_ids), REF_LIMIT), [(kind, line) for _, kind, line in entries]
+    return len(refs), requested, [(kind, line) for _, kind, line in entries]
 
 
 def summary(entries):
