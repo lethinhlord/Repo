@@ -36,6 +36,10 @@ ACTIONS = {
     "quarantine_host": "Áp dụng cô lập máy trạm theo phạm vi của bộ điều khiển",
 }
 ANALYSTS = {"kien": "Kiên", "thinh": "Thịnh"}
+MITRE = {
+    "c2": "MITRE ATT&CK T1071.001 (Application Layer Protocol: Web Protocols)",
+    "account": "MITRE ATT&CK T1110.001 (Brute Force: Password Guessing)",
+}
 AUTHORITY = {"AI_AUTO_LAB": "Tự động trong lab", "HUMAN_APPROVED": "Người vận hành phê duyệt"}
 SOURCE = {
     "sysmon": "Sysmon", "windows_security": "Windows Security",
@@ -267,7 +271,10 @@ def context(record, decision):
         for key, label in TELEMETRY_FIELDS.get(decision.get("family"), ())
         if number(value := fields.get(key), 10_000_000)
     ]
-    lines = ["", "Đánh giá", f"Họ sự cố · {family}", f"Risk · {fmt_score(decision.get('risk'))}"]
+    lines = ["", "Đánh giá", f"Họ sự cố · {family}"]
+    if decision.get("family") in MITRE:
+        lines.append("Kỹ thuật · " + MITRE[decision["family"]])
+    lines.append(f"Risk · {fmt_score(decision.get('risk'))}")
     if number(decision.get("probability_malicious"), 1):
         lines.append(f"Xác suất · {fmt_score(decision['probability_malicious'])}")
     if number(severity, 15):

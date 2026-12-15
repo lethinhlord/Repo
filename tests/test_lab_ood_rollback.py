@@ -248,3 +248,32 @@ def test_duplicate_approver_credential_is_rejected(tmp_path):
     config["credentials"] = {**template.config["credentials"], "approver": "o" * 40}
     with pytest.raises(ValueError, match="distinct"):
         SERVICE.Control(config, predictor=template.predictor, live=None)
+
+
+# --- Read-only MTTD/MTTR timeline ---------------------------------------------------
+
+
+def _metrics_module():
+    import importlib.util
+    path = (
+        __import__("pathlib").Path(__file__).resolve().parents[1]
+        / "docs/lab-response/deploy/demo-metrics.py"
+    )
+    spec = importlib.util.spec_from_file_location("demo_metrics", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_demo_metrics_reports_stage_latencies(tmp_path):
+    control, operation = applied_auto_operation(tmp_path)
+    control.receipt("win11", dict(
+        endpoint_id="win11", operation_id=operation, status="ROLLED_BACK",
+        observed_at=int(time.time()),
+    ))
+    metrics = _metrics_module()
+    report = metrics.collect(str(tmp_path / "control.sqlite3"))
+    row = next(r for r in report if r["operation_id"] == operation)
+    assert row["family"] == "c2"
+    assert row["mttr_seconds"] is not None
+    assert row["exposure_seconds"] is not None and row["exposure_seconds"] >= 0
