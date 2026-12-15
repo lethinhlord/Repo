@@ -21,6 +21,16 @@ from pathlib import Path
 
 FLAGS = dict(automation_eligible=False, deployment_eligible=False)
 ACCOUNT_APPROVAL_POLICY = "native-account-human-v1"
+C2_APPROVAL_POLICY = "native-c2-human-v1"
+HUMAN_APPROVAL_POLICIES = frozenset({ACCOUNT_APPROVAL_POLICY, C2_APPROVAL_POLICY})
+# Reservations the model raises about its own confidence. A human operator may waive
+# these for a specific reviewed incident with an explicit, audited acknowledgement,
+# because the native evidence (proven SID/destination, two sources, freshness) still
+# holds. Everything else stays a hard blocker that no consent can override.
+OUT_OF_DISTRIBUTION_REASONS = frozenset({
+    "model_probability_below_lab_floor",
+    "outside_development_feature_support",
+})
 TERMINAL = {"ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION"}
 RECEIPTS = {"PREPARED", "APPLIED", "ROLLED_BACK", "FAILED", "ROLLBACK_FAILED", "NO_MUTATION"}
 
@@ -129,6 +139,8 @@ class Control:
         self.policies, self.policy_hashes = {}, {}
         credentials = config["credentials"]
         keys = [credentials[x] for x in ("operator", "workflow", "ingest")]
+        if credentials.get("approver") is not None:
+            keys.append(credentials["approver"])
         keys.extend(credentials["executors"].values())
         if len(keys) != len(set(keys)) or any(not isinstance(k, str) or len(k) < 32 for k in keys):
             raise ValueError("use distinct random credentials of at least 32 characters")
@@ -218,6 +230,12 @@ class Control:
         for role in ("operator", "workflow", "ingest"):
             if hmac.compare_digest(token, credentials[role]):
                 return role, None
+        # Optional scoped credential for the Telegram relay/bot. It may only review and
+        # approve already-decided incidents and request early rollback; it can never arm,
+        # disarm, dispatch a functional test or read the full control export.
+        approver = credentials.get("approver")
+        if approver is not None and hmac.compare_digest(token, approver):
+            return "approver", None
         for endpoint, key in credentials["executors"].items():
             if hmac.compare_digest(token, key):
                 return "executor", endpoint
@@ -398,7 +416,7 @@ class Control:
         decision = self._evaluate(record)
         reasons = set(decision["reasons"])
         sources = decision["observed_sources"]
-        permitted = {"account_requires_operator_approval"}
+        permitted = {"account_requires_operator_approval"} | OUT_OF_DISTRIBUTION_REASONS
         if record.get("observed_sources") == ["windows_security"]:
             permitted.update({"fewer_than_two_observed_sources", "risk_below_lab_floor"})
         blockers = reasons - permitted
@@ -415,14 +433,18 @@ class Control:
             base_severity=incident.get("base_severity"), n8n_execution_id=execution_id,
             approval_blockers=sorted(blockers),
             requires_risk_acceptance="risk_below_lab_floor" in (reasons & permitted),
+            requires_out_of_distribution_acceptance=bool(reasons & OUT_OF_DISTRIBUTION_REASONS),
         )
 
     def review_account(self, body):
         with self.lock:
             return self._account_review(*self._account_record(body["incident_id"]))
 
-    def _account_snapshot_error(self, record, reviewed_hash):
-        """Hold live.lock across this check and the subsequent control DB commit."""
+    def _reviewed_snapshot_error(self, record, reviewed_hash):
+        """Hold live.lock across this check and the subsequent control DB commit.
+
+        Family-agnostic: used before every human-approved dispatch (account and C2).
+        """
         if digest(record) != reviewed_hash:
             return "reviewed account evidence changed"
         incident = record["incident"]
@@ -448,7 +470,7 @@ class Control:
                 raise ValueError("live:busy_retry_reviewed_approval")
             record, execution_id = self._account_record(body["incident_id"])
             reviewed_hash = body.get("evidence_sha256")
-            error = self._account_snapshot_error(record, reviewed_hash)
+            error = self._reviewed_snapshot_error(record, reviewed_hash)
             if error:
                 raise ValueError(error)
             review = self._account_review(record, execution_id)
@@ -460,6 +482,11 @@ class Control:
             consent = body.get("accept_single_source_risk", False)
             if type(consent) is not bool or (review["requires_risk_acceptance"] and not consent):
                 raise ValueError("explicit single-source risk acceptance required")
+            ood_consent = body.get("accept_out_of_distribution_risk", False)
+            if type(ood_consent) is not bool or (
+                review["requires_out_of_distribution_acceptance"] and not ood_consent
+            ):
+                raise ValueError("explicit out-of-distribution risk acceptance required")
             # One approved intent remains immutable even after rollback.
             prior = self.db.execute(
                 "SELECT body FROM jobs WHERE json_extract(body,'$.incident_id')=?",
@@ -482,8 +509,143 @@ class Control:
                 approval=dict(
                     **review, operator_role="operator",
                     accepted_single_source_risk=review["requires_risk_acceptance"] and consent,
+                    accepted_out_of_distribution_risk=(
+                        review["requires_out_of_distribution_acceptance"] and ood_consent
+                    ),
                 ),
             )
+
+    def review_c2(self, body):
+        with self.lock:
+            return self._c2_review(*self._c2_record(body["incident_id"]))
+
+    def _c2_record(self, key):
+        row = self.db.execute(
+            "SELECT body,decision,processed FROM incidents WHERE id=?", (key,)
+        ).fetchone()
+        if not row or not row["processed"] or not row["decision"]:
+            raise ValueError("c2 incident requires a completed workflow decision")
+        record, prior = json.loads(row["body"]), json.loads(row["decision"])
+        if (record["incident"]["family_hint"] != "c2"
+                or prior.get("disposition") != "ASSISTED" or not prior.get("n8n_execution_id")):
+            raise ValueError("incident has no active assisted c2 decision")
+        return record, prior["n8n_execution_id"]
+
+    def _c2_review(self, record, execution_id):
+        decision = self._evaluate(record)
+        reasons = set(decision["reasons"])
+        # A human operator may only waive the model's own confidence reservations and a
+        # risk score below the automation floor. Proven destination, two native sources,
+        # freshness, context and enrolment stay hard blockers.
+        permitted = {"risk_below_lab_floor"} | OUT_OF_DISTRIBUTION_REASONS
+        blockers = reasons - permitted
+        incident = record["incident"]
+        blockers.update(incident.get("review_reasons", []))
+        if record.get("closure_error") or record.get("quality_status") != "COMPLETE":
+            blockers.add("incomplete_evidence")
+        return dict(
+            **decision, approval_policy=C2_APPROVAL_POLICY,
+            evidence_sha256=digest(record), snapshot_revision=record.get("snapshot_revision"),
+            base_severity=incident.get("base_severity"), n8n_execution_id=execution_id,
+            approval_blockers=sorted(blockers),
+            requires_risk_acceptance="risk_below_lab_floor" in (reasons & permitted),
+            requires_out_of_distribution_acceptance=bool(reasons & OUT_OF_DISTRIBUTION_REASONS),
+        )
+
+    def approve_c2(self, body):
+        with self.lock, self._try_live_lock() as acquired, self.db:
+            if not acquired:
+                raise ValueError("live:busy_retry_reviewed_approval")
+            record, execution_id = self._c2_record(body["incident_id"])
+            reviewed_hash = body.get("evidence_sha256")
+            error = self._reviewed_snapshot_error(record, reviewed_hash)
+            if error:
+                raise ValueError(error)
+            review = self._c2_review(record, execution_id)
+            if review["approval_blockers"]:
+                blockers = ", ".join(review["approval_blockers"])
+                raise ValueError(f"c2 approval blocked: {blockers}")
+            target = review.get("target")
+            if not target or body.get("target") != target:
+                raise ValueError("target is not the proven destination of this incident")
+            consent = body.get("accept_out_of_distribution_risk", False)
+            needs_consent = (
+                review["requires_out_of_distribution_acceptance"]
+                or review["requires_risk_acceptance"]
+            )
+            if type(consent) is not bool or (needs_consent and not consent):
+                raise ValueError("explicit out-of-distribution risk acceptance required")
+            # One approved intent remains immutable even after rollback.
+            prior = self.db.execute(
+                "SELECT body FROM jobs WHERE json_extract(body,'$.incident_id')=?",
+                (body["incident_id"],),
+            ).fetchone()
+            if prior:
+                job = json.loads(prior["body"])
+                if (job["target"] != target
+                        or job.get("approval", {}).get("evidence_sha256") != reviewed_hash):
+                    raise ValueError("existing intent binds another target or evidence revision")
+                return job
+            if not -5 <= time.time() - instant(record["incident"]["end_time"]) <= 600:
+                raise ValueError("incident_not_fresh")
+            return self._new_job(
+                review["endpoint_id"],
+                "block_ip",
+                target,
+                "HUMAN_APPROVED",
+                incident_id=body["incident_id"],
+                approval=dict(
+                    **review, operator_role="operator",
+                    accepted_out_of_distribution_risk=needs_consent and consent,
+                ),
+            )
+
+    def request_rollback(self, body):
+        """Operator-initiated early rollback of any live operation, auto or approved.
+
+        An undelivered job is cancelled outright. A delivered or applied job has its
+        lease expiry brought to now and is flagged so the endpoint rolls it back on its
+        next poll; the endpoint still proves the rollback with a ROLLED_BACK receipt, so
+        the receipt-based verification is unchanged.
+        """
+        operation = body.get("operation_id")
+        if not isinstance(operation, str) or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", operation
+        ):
+            raise ValueError("valid operation_id required")
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM jobs WHERE id=?", (operation,)).fetchone()
+            if not row:
+                raise ValueError("unknown operation")
+            status = row["status"]
+            if status in TERMINAL:
+                return {"operation_id": operation, "status": status,
+                        "rollback": "already_terminal", **FLAGS}
+            now = time.time()
+            if status == "QUEUED":
+                self.db.execute(
+                    "UPDATE jobs SET status='CANCELLED_UNDELIVERED' WHERE id=? AND status='QUEUED'",
+                    (operation,),
+                )
+                self.audit("ROLLBACK_REQUESTED", {
+                    "operation_id": operation, "prior": status,
+                    "result": "cancelled_before_delivery",
+                })
+                return {"operation_id": operation, "status": "CANCELLED_UNDELIVERED",
+                        "rollback": "cancelled_before_delivery", **FLAGS}
+            job = json.loads(row["body"])
+            job["rollback_requested_at"] = now
+            job["expires_at"] = int(now)
+            self.db.execute(
+                "UPDATE jobs SET expires=?, body=? WHERE id=?",
+                (int(now), canonical(job).decode(), operation),
+            )
+            self.audit("ROLLBACK_REQUESTED", {
+                "operation_id": operation, "prior": status,
+                "result": "early_rollback_requested",
+            })
+            return {"operation_id": operation, "status": status,
+                    "rollback": "early_rollback_requested", **FLAGS}
 
     def _evaluate(self, record):
         row = record["incident"]
@@ -751,13 +913,18 @@ class Control:
                         continue
                     if job["authority"] == "HUMAN_APPROVED":
                         approval = job.get("approval", {})
-                        if approval.get("approval_policy") != ACCOUNT_APPROVAL_POLICY:
+                        policy_name = approval.get("approval_policy")
+                        if policy_name == ACCOUNT_APPROVAL_POLICY:
+                            recorder = self._account_record
+                        elif policy_name == C2_APPROVAL_POLICY:
+                            recorder = self._c2_record
+                        else:
                             continue
                         try:
-                            record, _ = self._account_record(job["incident_id"])
+                            record, _ = recorder(job["incident_id"])
                         except ValueError:
                             continue
-                        if self._account_snapshot_error(record, approval["evidence_sha256"]):
+                        if self._reviewed_snapshot_error(record, approval["evidence_sha256"]):
                             continue
                     if self.live is not None and job.get("authority") == "AI_AUTO_LAB":
                         if checked_auto or self.mode() != "LAB_AUTHORIZED":
@@ -779,6 +946,16 @@ class Control:
                     "UPDATE jobs SET status='DELIVERED' WHERE id=? AND status='QUEUED'",
                     [(row["id"],) for row in jobs],
                 )
+                # Operations the operator asked to roll back early, regardless of TTL or
+                # applied state. The endpoint force-rolls these back and returns receipts.
+                rollbacks = [
+                    r["id"] for r in self.db.execute(
+                        "SELECT id FROM jobs WHERE endpoint=? AND status NOT IN "
+                        "('ROLLED_BACK','EXPIRED_UNDELIVERED','CANCELLED_UNDELIVERED','NO_MUTATION') "
+                        "AND json_extract(body,'$.rollback_requested_at') IS NOT NULL ORDER BY rowid",
+                        (endpoint,),
+                    ).fetchall()
+                ]
                 self.db.commit()
         wire_fields = {
             "operation_id",
@@ -793,7 +970,8 @@ class Control:
             "jobs": [
                 {key: value for key, value in json.loads(row["body"]).items() if key in wire_fields}
                 for row in jobs
-            ]
+            ],
+            "rollbacks": rollbacks,
         }
 
     def receipt(self, endpoint, body):
@@ -967,6 +1145,19 @@ def make_handler(control, *, internal=False):
                 return control.poll(endpoint, body)
             if self.path == "/v1/executor/receipts" and role == "executor":
                 return control.receipt(endpoint, body)
+            if role in ("operator", "approver"):
+                # Review, approval and early rollback: available to the scoped approver
+                # credential (Telegram relay/bot) as well as the full operator.
+                if self.path == "/v1/operator/review-account":
+                    return control.review_account(body)
+                if self.path == "/v1/operator/approve-account":
+                    return control.approve_account(body)
+                if self.path == "/v1/operator/review-c2":
+                    return control.review_c2(body)
+                if self.path == "/v1/operator/approve-c2":
+                    return control.approve_c2(body)
+                if self.path == "/v1/operator/rollback":
+                    return control.request_rollback(body)
             if role == "operator":
                 if self.path == "/v1/operator/arm" and body.get("mode") == "LAB_AUTHORIZED":
                     return control.arm()
@@ -974,10 +1165,6 @@ def make_handler(control, *, internal=False):
                     return control.disarm()
                 if self.path == "/v1/operator/jobs":
                     return control.functional_job(body)
-                if self.path == "/v1/operator/review-account":
-                    return control.review_account(body)
-                if self.path == "/v1/operator/approve-account":
-                    return control.approve_account(body)
             raise PermissionError("route not authorized")
 
         def execute(self):
