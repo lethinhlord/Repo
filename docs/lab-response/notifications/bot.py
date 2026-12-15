@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -53,7 +54,8 @@ TELEMETRY_FIELDS = {
     ),
 }
 CALLBACK = re.compile(
-    r"datn:(status|incident|logs|openlog|archive|ai|human|kien|thinh|done|confirm|cancel|raw\d{1,3})"
+    r"datn:(status|incident|logs|openlog|archive|ai|human|kien|thinh|done|confirm|cancel|"
+    r"approve|confirm_approve|reject|unblock|confirm_unblock|raw\d{1,3})"
     r"(?::([1-9]\d{0,13}))?"
 )
 PAGE_SIZE = 5
@@ -130,6 +132,42 @@ class TelegramError(OSError):
         self.unchanged = "message is not modified" in description
         self.missing_message = "message to edit not found" in description
         super().__init__(f"Telegram HTTP {code}")
+
+
+class ControlError(Exception):
+    """A rejection returned by the lab control service."""
+
+
+def control_client(url, ca_cert, token):
+    """Scoped approver client: review, approve and roll back already-decided incidents.
+
+    Returns a callable (route, body) -> parsed JSON, or None when the bot is run
+    without an approver credential, in which case the approval buttons stay disabled.
+    """
+    if not (url and ca_cert and token):
+        return None
+    base = url.rstrip("/")
+    context = ssl.create_default_context(cafile=str(ca_cert))
+
+    def call(route, body):
+        message = json.dumps(body, allow_nan=False).encode()
+        request = urllib.request.Request(
+            base + route, data=message,
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, context=context, timeout=30) as response:
+                return json.loads(response.read(1024 * 1024 + 1))
+        except urllib.error.HTTPError as error:
+            detail = ""
+            with suppress(OSError, ValueError):
+                detail = json.loads(error.read(4096)).get("detail", "")
+            raise ControlError(detail or f"HTTP {error.code}") from None
+        except (OSError, ValueError):
+            raise ControlError("không gọi được dịch vụ điều khiển") from None
+
+    return call
 
 
 def telegram(token):
@@ -494,6 +532,105 @@ def show_log_page(call, db, chat, anchor, reply):
         db.execute("INSERT INTO log_views VALUES (?,?,?)", (chat, anchor, sent["message_id"]))
 
 
+CONTROL_COMMANDS = {"approve", "confirm_approve", "reject", "unblock", "confirm_unblock"}
+
+
+def _account_target(review):
+    sids = review.get("account_target_sids") or []
+    if len(sids) != 1:
+        return None, ("Hồ sơ có nhiều SID đích, hãy duyệt bằng labctl approve-account "
+                      "để chọn đúng SID.")
+    return sids[0], None
+
+
+def _approval_body(family, review):
+    """Build the approval request; tapping confirm is the explicit risk acknowledgement."""
+    if family == "c2":
+        return dict(
+            incident_id=review["incident_id"], target=review.get("target"),
+            evidence_sha256=review["evidence_sha256"],
+            accept_out_of_distribution_risk=bool(
+                review.get("requires_out_of_distribution_acceptance")
+                or review.get("requires_risk_acceptance")
+            ),
+        )
+    sid, error = _account_target(review)
+    if error:
+        return error
+    return dict(
+        incident_id=review["incident_id"], target=sid,
+        evidence_sha256=review["evidence_sha256"],
+        accept_single_source_risk=bool(review.get("requires_risk_acceptance")),
+        accept_out_of_distribution_risk=bool(review.get("requires_out_of_distribution_acceptance")),
+    )
+
+
+def _consent_lines(review):
+    notes = []
+    if review.get("requires_out_of_distribution_acceptance"):
+        notes.append("Bạn xác nhận chấp nhận rủi ro: mô hình báo ca này nằm ngoài miền huấn luyện.")
+    if review.get("requires_risk_acceptance"):
+        notes.append("Bạn xác nhận chấp nhận điểm rủi ro dưới ngưỡng tự động.")
+    return notes
+
+
+def operator_control(cfg, event, decision, job, job_doc, command, anchor):
+    """Real approve / reject / early-rollback through the scoped control client."""
+    family = decision.get("family")
+    control = getattr(cfg, "control", None)
+    if command == "reject":
+        return "Đã ghi từ chối phản ứng tự động; không cấp tác vụ nào.", None
+    if control is None:
+        return "Duyệt và hoàn tác trực tiếp chưa được bật trên bot này.", None
+    route = "/v1/operator/review-c2" if family == "c2" else "/v1/operator/review-account"
+
+    if command in ("approve", "confirm_approve"):
+        try:
+            review = control(route, {"incident_id": event["incident_id"]})
+        except ControlError as error:
+            return f"Không xem xét được hồ sơ: {error}", None
+        blockers = review.get("approval_blockers") or []
+        if blockers:
+            return "Chưa đủ điều kiện duyệt: " + ", ".join(blockers), None
+        body = _approval_body(family, review)
+        if isinstance(body, str):
+            return body, None
+        target = body["target"]
+        if command == "approve":
+            kind = "chặn đích" if family == "c2" else "khóa tài khoản SID"
+            lines = [f"Xác nhận duyệt {kind} {target}?",
+                     f"Mã bằng chứng: {review['evidence_sha256'][:12]}", *_consent_lines(review)]
+            return "\n".join(lines), buttons(
+                anchor, [("Xác nhận duyệt", "confirm_approve")], [("Quay lại", "cancel")]
+            )
+        approve_route = "/v1/operator/approve-c2" if family == "c2" else "/v1/operator/approve-account"
+        try:
+            result = control(approve_route, body)
+        except ControlError as error:
+            return f"Duyệt bị từ chối: {error}", None
+        return (f"Đã duyệt. Thẩm quyền {result.get('authority')}, mã tác vụ "
+                f"{result.get('operation_id')}. Chờ biên nhận của Executor."), None
+
+    operation = event.get("operation_id") or (job_doc or {}).get("operation_id") or (
+        job or {}).get("operation_id")
+    if not operation:
+        return "Chưa có tác vụ nào để hoàn tác cho sự cố này.", None
+    if command == "unblock":
+        return (f"Hoàn tác sớm tác vụ {operation}? Executor sẽ gỡ ngay và gửi biên nhận."), buttons(
+            anchor, [("Xác nhận hoàn tác", "confirm_unblock")], [("Quay lại", "cancel")]
+        )
+    try:
+        result = control("/v1/operator/rollback", {"operation_id": operation})
+    except ControlError as error:
+        return f"Hoàn tác bị từ chối: {error}", None
+    outcome = {
+        "cancelled_before_delivery": "Đã hủy tác vụ trước khi giao cho máy đích.",
+        "early_rollback_requested": "Đã yêu cầu Executor hoàn tác ngay; chờ biên nhận ROLLED_BACK.",
+        "already_terminal": "Tác vụ đã kết thúc trước đó, không cần hoàn tác.",
+    }.get(result.get("rollback"), "Đã gửi yêu cầu hoàn tác.")
+    return outcome, None
+
+
 def handle(call, cfg, db, update):
     callback = update.get("callback_query")
     if not callback:
@@ -553,6 +690,16 @@ def handle(call, cfg, db, update):
             if can_ai:
                 routing_controls.insert(0, ("Đề nghị AI xử lý", "ai"))
             controls.extend([[control] for control in routing_controls])
+            if getattr(cfg, "control", None) is not None:
+                controls.append([("Duyệt và cấp tác vụ (thật)", "approve")])
+                controls.append([("Từ chối", "reject")])
+        operation = event.get("operation_id") or (job_doc or {}).get("operation_id")
+        active = job and job["status"] not in (
+            "ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION", "FAILED",
+        )
+        if (command in ("incident", "cancel") and operation and active
+                and getattr(cfg, "control", None) is not None):
+            controls.append([("Gỡ chặn / hoàn tác sớm", "unblock")])
         if controls:
             markup = buttons(anchor, *controls)
         details = "\n".join(lines)
@@ -579,6 +726,10 @@ def handle(call, cfg, db, update):
             )
         else:
             details = "Chỉ người trực đang được giao mới xác nhận được."
+    elif command in CONTROL_COMMANDS:
+        details, markup = operator_control(
+            cfg, event, decision, job, job_doc, command, anchor
+        )
     else:
         details, markup = route_transition(
             db, chat, event["incident_id"], command, actor, cfg.roster, can_human, can_ai, anchor
@@ -650,6 +801,10 @@ def main():
                         metavar=("OUTBOX", "CONTROL_DB"))
     parser.add_argument("--log-source", nargs=2, action="append", type=Path, default=[],
                         metavar=("CONTROL_DB", "LIVE_DB"))
+    parser.add_argument("--control-url", help="Base URL of the lab control service for approvals")
+    parser.add_argument("--control-ca", type=Path, help="CA certificate verifying the service TLS")
+    parser.add_argument("--approver-token-file", type=Path,
+                        help="File holding the scoped approver credential")
     cfg = parser.parse_args()
     if not 0 <= cfg.review_floor <= cfg.ai_floor <= 1:
         parser.error("review and AI floors must be ordered within 0..1")
@@ -666,6 +821,14 @@ def main():
         parser.error("bot state must be distinct from the source databases")
     cfg.roster = {"kien": cfg.kien_id, "thinh": cfg.thinh_id}
     cfg.log_source = {control.resolve(): live for control, live in cfg.log_source}
+    approver = None
+    if cfg.approver_token_file:
+        approver = cfg.approver_token_file.read_text(encoding="ascii").strip()
+        if len(approver) < 32:
+            parser.error("approver credential must be at least 32 characters")
+        if not cfg.control_url or not cfg.control_ca or not cfg.control_ca.is_file():
+            parser.error("approver token needs --control-url and an existing --control-ca")
+    cfg.control = control_client(cfg.control_url, cfg.control_ca, approver)
     token = cfg.token_file.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"\d{7,16}:[A-Za-z0-9_-]{25,}", token):
         parser.error("invalid Telegram token format")
