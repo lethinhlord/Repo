@@ -94,7 +94,10 @@ trước**: ca sẽ ra ASSISTED và được duyệt tay (mục 6). Nếu muốn
 
 Cấp cho bot một khóa riêng chỉ có quyền duyệt. Thêm khóa `approver` vào cấu hình
 credential của dịch vụ điều khiển (ví dụ trong gói cấu hình riêng), chuỗi ngẫu nhiên
-≥ 32 ký tự, khác mọi khóa khác. Rồi chạy bot với:
+≥ 32 ký tự, khác mọi khóa khác, rồi khởi động lại dịch vụ với **cùng `state_dir` cũ**.
+Khóa `approver` không tính vào dấu ràng buộc chính sách/mô hình, nên thêm, đổi hay bỏ
+khóa này không làm lỗi `policy/model configuration changed` và không cần state mới
+(baseline, checkpoint, dữ liệu cũ giữ nguyên). Relay không cần đổi gì. Rồi chạy bot với:
 
 ```bash
 python3 notifications/bot.py \
