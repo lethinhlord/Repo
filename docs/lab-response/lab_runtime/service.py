@@ -201,14 +201,19 @@ class Control:
                 WHERE json_extract(body,'$.incident_id') IS NOT NULL;
         """)
         # Never reuse durable state after a silent policy, source or model replacement.
-        policy_binding = digest(
-            {
-                key: value
-                for key, value in config.items()
-                if key
-                not in {"mode", "bind", "port", "tls_cert", "tls_key", "internal_port", "state_dir"}
-            }
-        )
+        # The optional Telegram approver credential is excluded: it carries no policy,
+        # source or model content, so enabling, rotating or removing it must not orphan
+        # the existing state (the binding stays identical to a config without it).
+        bound = {
+            key: value
+            for key, value in config.items()
+            if key
+            not in {"mode", "bind", "port", "tls_cert", "tls_key", "internal_port", "state_dir"}
+        }
+        bound["credentials"] = {
+            key: value for key, value in credentials.items() if key != "approver"
+        }
+        policy_binding = digest(bound)
         with self.db:
             prior = self.db.execute("SELECT value FROM settings WHERE key='binding'").fetchone()
             if prior and prior["value"] != policy_binding:

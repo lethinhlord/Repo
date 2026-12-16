@@ -1028,3 +1028,19 @@ def test_v6_revoked_incident_is_acknowledged(tmp_path):
     assert c.state()["decisions"][0]["disposition"] == (
         "REVOKED_REQUIRES_REVIEW"
     )
+
+
+def test_adding_approver_credential_keeps_existing_state(tmp_path):
+    c = engine(tmp_path)
+    enroll(c)
+    config = json.loads(json.dumps(c.config))
+    config["credentials"]["approver"] = "a" * 40
+    reopened = type(c)(config, predictor=c.predictor, live=None)
+    assert reopened.authenticate("a" * 40) == ("approver", None)
+    # Removing it again also reuses the same state.
+    config["credentials"].pop("approver")
+    type(c)(config, predictor=c.predictor, live=None)
+    # A real policy change still refuses the old state.
+    config["probability_floor"] = 0.8
+    with pytest.raises(ValueError, match="new state_dir"):
+        type(c)(config, predictor=c.predictor, live=None)
