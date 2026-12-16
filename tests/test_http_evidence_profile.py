@@ -274,3 +274,113 @@ def test_http_cache_uses_own_source_grace_and_refuses_configuration_reinterpreta
     config["windows_agent_name"] = "CHANGED-HOST"
     with pytest.raises(FeatureStateConflictError, match="source"):
         store.ingest(events()[1])
+
+
+HTTP_KEYS = (
+    "http_evidence_available",
+    "http_transaction_count",
+    "http_post_fraction",
+    "http_method_switch_fraction",
+    "http_response_bytes_log1p",
+)
+
+
+def _keepalive(events, *, second_at="2027-01-01T00:00:15+00:00", tx_ids=(0, 1)):
+    """Move beacon n=2 onto connection n=1 (HTTP/1.1 keep-alive, like Go/Sliver).
+
+    Result: 8 HTTP transactions, 7 TCP connections and 7 final flows; the
+    one-to-one HTTP/TCP assumption no longer holds although evidence is complete.
+    """
+    first = second = None
+    rows = []
+    for row in events:
+        win = row.get("data", {}).get("win")
+        if win and win["system"]["eventID"] == "3" and win["eventdata"]["sourcePort"] == "50002":
+            continue
+        if "full_log" in row:
+            p = json.loads(row["full_log"])
+            if p["src_port"] == 50001 and p["event_type"] == "http":
+                first = p
+            if p["src_port"] == 50002:
+                if p["event_type"] == "flow":
+                    second_flow = p
+                    continue
+                if p["event_type"] == "alert":
+                    continue
+                second = (row, p)
+        rows.append(row)
+    row, p = second
+    p.update(src_port=first["src_port"], flow_id=first["flow_id"], timestamp=second_at)
+    row["timestamp"] = second_at
+    if tx_ids is not None:
+        p["tx_id"] = tx_ids[1]
+    row["full_log"] = json.dumps(p)
+    for row in rows:
+        if "full_log" not in row:
+            continue
+        q = json.loads(row["full_log"])
+        if q["event_type"] == "http" and q["http"] == first["http"] and tx_ids is not None:
+            q["tx_id"] = tx_ids[0]
+        if q["src_port"] == 50001 and q["event_type"] == "flow":
+            q["flow"]["end"] = "2027-01-01T00:00:15.010000+00:00"
+            q["flow"]["bytes_toserver"] += second_flow["flow"]["bytes_toserver"]
+            q["flow"]["bytes_toclient"] += second_flow["flow"]["bytes_toclient"]
+        row["full_log"] = json.dumps(q)
+    return rows
+
+
+def test_keepalive_connection_keeps_http_and_flow_evidence(tmp_path):
+    """Regression: 8 HTTP over 7 TCP made both masks 0.0 and C2 looked benign."""
+    _, _, events = http_events(tmp_path)
+    original = enrich(tmp_path, deepcopy(events))
+    value = enrich(tmp_path, _keepalive(deepcopy(events)))
+    assert {k: value[k] for k in HTTP_KEYS} == {k: original[k] for k in HTTP_KEYS}
+    assert value["http_evidence_available"] == value["flow_evidence_available"] == 1
+    assert value["http_transaction_count"] == 8
+
+
+def test_keepalive_order_uses_suricata_tx_id_then_refuses_ties(tmp_path):
+    _, _, events = http_events(tmp_path)
+    reversed_ids = enrich(tmp_path, _keepalive(deepcopy(events), tx_ids=(1, 0)))
+    assert reversed_ids["http_evidence_available"] == 1
+    assert reversed_ids["http_method_switch_fraction"] == round(6 / 7, 6)
+    tie = _keepalive(deepcopy(events), second_at="2027-01-01T00:00:10+00:00", tx_ids=None)
+    value = enrich(tmp_path, tie)
+    assert value["http_evidence_available"] == value["flow_evidence_available"] == 0
+
+
+def test_connection_without_http_transaction_stays_unknown(tmp_path):
+    _, _, events = http_events(tmp_path)
+    rows = [
+        r
+        for r in events
+        if not (
+            "full_log" in r
+            and json.loads(r["full_log"])["event_type"] == "http"
+            and json.loads(r["full_log"])["src_port"] == 50003
+        )
+    ]
+    value = enrich(tmp_path, rows)
+    assert value["http_evidence_available"] == value["flow_evidence_available"] == 0
+
+
+def test_one_to_one_correlation_reasons_are_explicit(tmp_path):
+    from ml.feature_pipeline import derive_c2_network_evidence
+    from ml.http_features import correlate_http_transactions
+    from ml.stream_features import dominant_tcp_conversation
+    from ml.telemetry import event_time, suricata_payload
+
+    _, source, events = http_events(tmp_path)
+    alerts = alerts_for(_keepalive(deepcopy(events)))
+    proof = derive_c2_network_evidence(alerts, source.model_dump(), taxonomy={"rules": []})
+    winner = dominant_tcp_conversation(list(proof.streams))
+    transactions = []
+    for a in alerts:
+        p = suricata_payload(a.model_dump(mode="json"))
+        if p and p["event_type"] == "http":
+            transactions.append((p, event_time(a.model_dump(mode="json"))))
+    assert (len(transactions), len(winner)) == (8, 7)
+    ordered, reason = correlate_http_transactions(transactions, winner, 10)
+    assert reason is None and len(ordered) == 8
+    ordered, reason = correlate_http_transactions(transactions[:-1], winner, 10)
+    assert ordered is None and reason == "connection_without_transaction"

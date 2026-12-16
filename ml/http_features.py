@@ -95,6 +95,58 @@ def _parent_features(alerts, winner, windows_agent):
     }
 
 
+def _transaction_order(items):
+    """Order transactions sharing one TCP connection, or None when unproven.
+
+    Suricata numbers HTTP transactions within a flow (``tx_id``); when it is
+    absent, distinct event times are the only acceptable proof of order.
+    """
+    ids = [p.get("tx_id") for p, _ in items]
+    if all(type(x) is int and x >= 0 for x in ids) and len(set(ids)) == len(ids):
+        return [item for _, item in sorted(zip(ids, items, strict=True), key=lambda x: x[0])]
+    times = [at for _, at in items]
+    if len(set(times)) != len(times):
+        return None
+    return sorted(items, key=lambda x: x[1])
+
+
+def correlate_http_transactions(transactions, winner, tolerance):
+    """Bind HTTP transactions to proven TCP connections without guessing.
+
+    Each transaction must match exactly one connection of the dominant stream
+    and every connection must carry at least one transaction, all on one
+    Suricata flow. A connection may carry several transactions (HTTP/1.1
+    keep-alive, as used by Go/Sliver HTTP clients); one-shot clients such as
+    ``curl.exe`` keep the original one-to-one binding unchanged.
+
+    Returns ``(ordered, None)`` or ``(None, reason)``.
+    """
+    owners = [
+        [j for j, x in enumerate(winner) if suricata_correlates(p, at, [x.network], tolerance)]
+        for p, at in transactions
+    ]
+    if any(len(o) != 1 for o in owners):
+        return None, "transaction_without_unique_connection"
+    per_connection = [
+        [transactions[i] for i, o in enumerate(owners) if o[0] == j] for j in range(len(winner))
+    ]
+    if any(not items for items in per_connection):
+        return None, "connection_without_transaction"
+    if any(len({flow_connection_key(p) for p, _ in items}) != 1 for items in per_connection):
+        return None, "connection_spans_multiple_flows"
+    if len({x.network.timestamp for x in winner}) != len(winner):
+        return None, "equal_connection_timestamps"  # Do not prove HTTP method sequence.
+    ordered = []
+    for _, items in sorted(
+        zip(winner, per_connection, strict=True), key=lambda x: x[0].network.timestamp
+    ):
+        sequence = _transaction_order(items)
+        if sequence is None:
+            return None, "unordered_keepalive_transactions"
+        ordered.extend(sequence)
+    return ordered, None
+
+
 def derive_http_features(alerts, proof, config, *, window_minutes: int = 5) -> dict[str, float]:
     """Use only the dominant proven TCP stream and its complete native evidence.
 
@@ -128,24 +180,9 @@ def derive_http_features(alerts, proof, config, *, window_minutes: int = 5) -> d
         and at is not None
         and suricata_correlates(p, at, [x.network for x in winner], tolerance)
     ]
-    edges = [
-        [
-            i
-            for i, (p, at) in enumerate(transactions)
-            if suricata_correlates(p, at, [x.network], tolerance)
-        ]
-        for x in winner
-    ]
-    if (
-        len(transactions) != len(winner)
-        or any(len(e) != 1 for e in edges)
-        or len({e[0] for e in edges if e}) != len(transactions)
-    ):
+    ordered, _ = correlate_http_transactions(transactions, winner, tolerance)
+    if ordered is None:
         return result
-    connections = sorted(zip(winner, edges, strict=True), key=lambda x: x[0].network.timestamp)
-    ordered = [transactions[edge[0]] for _, edge in connections]
-    if len({x.network.timestamp for x, _ in connections}) != len(connections):
-        return result  # Equal timestamps do not prove HTTP method sequence.
     methods, lengths = [], []
     for p, _ in ordered:
         http = p.get("http")
