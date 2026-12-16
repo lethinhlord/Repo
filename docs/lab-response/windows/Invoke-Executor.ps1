@@ -58,6 +58,24 @@ do {
             } finally { $lock.Dispose() }
             if ($journal) { try { Send-LabReceipt $config $journal $Root } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' } }
         }
+        # Operator-requested early rollback. The controller lists operations to undo
+        # before their TTL; each is still proven by its own ROLLED_BACK receipt.
+        $rollbacks=@()
+        if ($response.ContainsKey('rollbacks') -and $response.rollbacks -is [Array]) { $rollbacks=$response.rollbacks }
+        if ($rollbacks.Count -gt 32) { throw 'Excessive rollback batch' }
+        foreach ($operation in $rollbacks) {
+            if ($operation -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { continue }
+            $file=Join-Path $Root ('operations\'+$operation+'.json')
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            $journal=$null
+            $lock=Enter-LabLock $Root
+            try {
+                $journal=Read-LabJson $file
+                if ($journal.phase -notin @('ROLLED_BACK','FAILED','NO_MUTATION')) { $journal=Invoke-LabRollback $Root $config $journal }
+            } catch { Write-LabLocalError $Root 'EARLY_ROLLBACK_PENDING'; $journal=$null }
+            finally { $lock.Dispose() }
+            if ($journal) { try { Send-LabReceipt $config $journal $Root } catch { Write-LabLocalError $Root 'RECEIPT_DELIVERY_PENDING' } }
+        }
     } catch { Write-LabLocalError $Root 'EXECUTOR_NOT_READY_OR_NETWORK_UNAVAILABLE' }
     if (-not $Once) { Start-Sleep -Seconds 5 }
 } while (-not $Once)

@@ -183,5 +183,82 @@ class TelegramBotTests(unittest.TestCase):
             self.assertEqual(relay.dispatch(queue, lambda _: self.fail("duplicate send")), 0)
 
 
+class OperatorControlTests(unittest.TestCase):
+    def client(self, responses):
+        calls = []
+
+        def control(route, body):
+            calls.append((route, body))
+            value = responses[route]
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        return control, calls
+
+    def test_approve_first_tap_reviews_and_offers_confirmation(self):
+        review = {"incident_id": "INC-X", "family": "c2", "target": "10.40.0.10",
+                  "evidence_sha256": "a" * 64, "approval_blockers": [],
+                  "requires_out_of_distribution_acceptance": True}
+        control, calls = self.client({"/v1/operator/review-c2": review})
+        cfg = SimpleNamespace(control=control)
+        details, markup = bot.operator_control(
+            cfg, {"incident_id": "INC-X"}, {"family": "c2"}, None, None, "approve", 10)
+        self.assertEqual(calls[0][0], "/v1/operator/review-c2")
+        self.assertIn("Xác nhận duyệt", details)
+        self.assertIn("ngoài miền", details)
+        actions = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+        self.assertIn("datn:confirm_approve:10", actions)
+
+    def test_confirm_approve_calls_real_approval(self):
+        review = {"incident_id": "INC-X", "family": "c2", "target": "10.40.0.10",
+                  "evidence_sha256": "a" * 64, "approval_blockers": [],
+                  "requires_out_of_distribution_acceptance": True}
+        control, calls = self.client({
+            "/v1/operator/review-c2": review,
+            "/v1/operator/approve-c2": {"authority": "HUMAN_APPROVED", "operation_id": "op-1"},
+        })
+        details, markup = bot.operator_control(
+            SimpleNamespace(control=control), {"incident_id": "INC-X"},
+            {"family": "c2"}, None, None, "confirm_approve", 10)
+        self.assertEqual(calls[1][0], "/v1/operator/approve-c2")
+        self.assertTrue(calls[1][1]["accept_out_of_distribution_risk"])
+        self.assertIn("op-1", details)
+        self.assertIsNone(markup)
+
+    def test_approve_reports_blockers_without_approving(self):
+        review = {"incident_id": "INC-X", "family": "c2",
+                  "approval_blockers": ["unproven_target"]}
+        control, calls = self.client({"/v1/operator/review-c2": review})
+        details, markup = bot.operator_control(
+            SimpleNamespace(control=control), {"incident_id": "INC-X"},
+            {"family": "c2"}, None, None, "confirm_approve", 10)
+        self.assertIn("unproven_target", details)
+        self.assertEqual([c[0] for c in calls], ["/v1/operator/review-c2"])
+
+    def test_confirm_unblock_requests_rollback(self):
+        control, calls = self.client(
+            {"/v1/operator/rollback": {"rollback": "early_rollback_requested"}})
+        details, _ = bot.operator_control(
+            SimpleNamespace(control=control),
+            {"incident_id": "INC-X", "operation_id": "op-1"},
+            {"family": "c2"}, None, None, "confirm_unblock", 10)
+        self.assertEqual(calls[0], ("/v1/operator/rollback", {"operation_id": "op-1"}))
+        self.assertIn("ROLLED_BACK", details)
+
+    def test_controls_disabled_without_approver(self):
+        details, markup = bot.operator_control(
+            SimpleNamespace(control=None), {"incident_id": "INC-X"},
+            {"family": "c2"}, None, None, "approve", 10)
+        self.assertIn("chưa được bật", details)
+        self.assertIsNone(markup)
+
+    def test_reject_records_without_control_call(self):
+        details, _ = bot.operator_control(
+            SimpleNamespace(control=None), {"incident_id": "INC-X"},
+            {"family": "account"}, None, None, "reject", 10)
+        self.assertIn("từ chối", details)
+
+
 if __name__ == "__main__":
     unittest.main()

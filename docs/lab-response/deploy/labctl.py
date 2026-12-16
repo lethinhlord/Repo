@@ -53,8 +53,20 @@ def main():
     approve.add_argument("--evidence-sha256", required=True, help="Digest shown by review-account")
     approve.add_argument("--accept-single-source-risk", action="store_true",
                          help="Accept the displayed risk shortfall for native Windows Security")
+    approve.add_argument("--accept-out-of-distribution-risk", action="store_true",
+                         help="Accept that the model flagged this incident outside its training")
     review = commands.add_parser("review-account")
     review.add_argument("--incident", required=True)
+    review_c2 = commands.add_parser("review-c2")
+    review_c2.add_argument("--incident", required=True)
+    approve_c2 = commands.add_parser("approve-c2")
+    approve_c2.add_argument("--incident", required=True)
+    approve_c2.add_argument("--ip", required=True, help="Proven destination shown by review-c2")
+    approve_c2.add_argument("--evidence-sha256", required=True, help="Digest shown by review-c2")
+    approve_c2.add_argument("--accept-out-of-distribution-risk", action="store_true",
+                            help="Accept that the model flagged this incident outside its training")
+    rollback = commands.add_parser("rollback")
+    rollback.add_argument("--operation", required=True, help="operation_id to roll back now")
     export = commands.add_parser("export")
     export.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -81,8 +93,19 @@ def main():
         route, body = (
             "/v1/operator/approve-account",
             dict(incident_id=args.incident, target=args.sid, evidence_sha256=args.evidence_sha256,
-                 accept_single_source_risk=args.accept_single_source_risk),
+                 accept_single_source_risk=args.accept_single_source_risk,
+                 accept_out_of_distribution_risk=args.accept_out_of_distribution_risk),
         )
+    elif args.command == "review-c2":
+        route, body = "/v1/operator/review-c2", {"incident_id": args.incident}
+    elif args.command == "approve-c2":
+        route, body = (
+            "/v1/operator/approve-c2",
+            dict(incident_id=args.incident, target=args.ip, evidence_sha256=args.evidence_sha256,
+                 accept_out_of_distribution_risk=args.accept_out_of_distribution_risk),
+        )
+    elif args.command == "rollback":
+        route, body = "/v1/operator/rollback", {"operation_id": args.operation}
     try:
         result = request(args.private.resolve(strict=True), route, body)
         rendered = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
