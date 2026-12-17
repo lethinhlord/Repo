@@ -121,8 +121,12 @@ def diff(later, earlier):
 
 
 # Display labels for the terminal summary only; --json keeps the stored codes unchanged.
-DISPOSITION_LABELS = {"ASSISTED": "cần người duyệt", "LAB_AUTO_CANDIDATE": "đủ điều kiện AI tự động"}
-AUTHORITY_LABELS = {"AI_AUTO_LAB": "AI tự động phản ứng", "HUMAN_APPROVED": "người vận hành phê duyệt"}
+DISPOSITION_LABELS = {
+    "ASSISTED": "cần người duyệt", "LAB_AUTO_CANDIDATE": "đủ điều kiện AI tự động",
+}
+AUTHORITY_LABELS = {
+    "AI_AUTO_LAB": "AI tự động phản ứng", "HUMAN_APPROVED": "người vận hành phê duyệt",
+}
 
 
 def main():
@@ -141,7 +145,8 @@ def main():
         disposition = DISPOSITION_LABELS.get(row["disposition"], row["disposition"])
         print(f"Sự cố {row['incident_id']} ({row['family']}, {disposition})")
         if row["operation_id"]:
-            print(f"  Tác vụ {row['operation_id']} ({AUTHORITY_LABELS.get(row['authority'], row['authority']) or 'không rõ quyền'})")
+            authority = AUTHORITY_LABELS.get(row["authority"], row["authority"])
+            print(f"  Tác vụ {row['operation_id']} ({authority or 'không rõ quyền'})")
         print(f"  MTTD quan sát→quyết định : {fmt(row['mttd_seconds'])}")
         print(f"  MTTR quyết định→APPLIED  : {fmt(row['mttr_seconds'])}")
         print(f"  Phơi nhiễm APPLIED→undo  : {fmt(row['exposure_seconds'])}")
