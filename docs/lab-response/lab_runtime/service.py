@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -33,6 +33,19 @@ OUT_OF_DISTRIBUTION_REASONS = frozenset({
 })
 TERMINAL = {"ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION"}
 RECEIPTS = {"PREPARED", "APPLIED", "ROLLED_BACK", "FAILED", "ROLLBACK_FAILED", "NO_MUTATION"}
+# C02: consecutive fixed windows of one C2 behaviour are separate incidents by
+# design (incident_id binds asset + 300 s bucket). Control links them only when
+# native evidence proves the same Sysmon process GUID and the same destination.
+CORRELATION_WINDOW_SECONDS = 300
+CORRELATION_MAX_CHAIN = 24
+SAME_PROCESS = "same_process_and_destination"
+UNVERIFIED_PROCESS = "same_destination_unverified_process"
+# A reviewed human approval waits this long for the live evidence lock, which ingest,
+# transport and finalize hold for short bounded periods. It must stay well below the
+# approver clients' HTTP timeouts (bot 30 s, labctl 90 s). Workflow ticks and executor
+# polls keep their non-blocking attempt: they are retried on their own schedule.
+APPROVAL_LIVE_LOCK_TIMEOUT = 10.0
+BUSY_APPROVAL = "live:busy_retry_reviewed_approval"
 
 
 def canonical(value):
@@ -136,6 +149,7 @@ class Control:
         # Separate from the control DB lock: reject overlapping workflow requests
         # instead of leaving multiple long-running finalize() calls queued.
         self.tick_gate = threading.Lock()
+        self.approval_lock_timeout = APPROVAL_LIVE_LOCK_TIMEOUT
         self.policies, self.policy_hashes = {}, {}
         credentials = config["credentials"]
         keys = [credentials[x] for x in ("operator", "workflow", "ingest")]
@@ -470,9 +484,11 @@ class Control:
         return None
 
     def approve_account(self, body):
-        with self.lock, self._try_live_lock() as acquired, self.db:
+        with self.lock, self._try_live_lock(
+            timeout=self.approval_lock_timeout, operation="approve_account"
+        ) as acquired, self.db:
             if not acquired:
-                raise ValueError("live:busy_retry_reviewed_approval")
+                raise self._busy_approval_error(body.get("incident_id"))
             record, execution_id = self._account_record(body["incident_id"])
             reviewed_hash = body.get("evidence_sha256")
             error = self._reviewed_snapshot_error(record, reviewed_hash)
@@ -558,9 +574,11 @@ class Control:
         )
 
     def approve_c2(self, body):
-        with self.lock, self._try_live_lock() as acquired, self.db:
+        with self.lock, self._try_live_lock(
+            timeout=self.approval_lock_timeout, operation="approve_c2"
+        ) as acquired, self.db:
             if not acquired:
-                raise ValueError("live:busy_retry_reviewed_approval")
+                raise self._busy_approval_error(body.get("incident_id"))
             record, execution_id = self._c2_record(body["incident_id"])
             reviewed_hash = body.get("evidence_sha256")
             error = self._reviewed_snapshot_error(record, reviewed_hash)
@@ -593,6 +611,15 @@ class Control:
                 return job
             if not -5 <= time.time() - instant(record["incident"]["end_time"]) <= 600:
                 raise ValueError("incident_not_fresh")
+            duplicate = self._related_active_job(
+                review["endpoint_id"], target, review.get("correlation")
+            )
+            if duplicate:
+                # Same process, same destination, block still active: one task only.
+                raise ValueError(
+                    "c2_duplicate_of_active_operation:"
+                    f"{duplicate['operation_id']}:{duplicate['incident_id']}"
+                )
             return self._new_job(
                 review["endpoint_id"],
                 "block_ip",
@@ -652,10 +679,93 @@ class Control:
             return {"operation_id": operation, "status": status,
                     "rollback": "early_rollback_requested", **FLAGS}
 
+    @staticmethod
+    def _c2_identity(record):
+        row = record.get("incident") or {}
+        if row.get("family_hint") != "c2" or not row.get("start_time"):
+            return None
+        try:
+            start = instant(row["start_time"])
+        except (TypeError, ValueError):
+            return None
+        guids = record.get("network_process_guids") or []
+        return dict(
+            asset=str(row.get("asset_id", "")).casefold(),
+            target=(row.get("indicator_attribution") or {}).get("destination"),
+            bucket=math.floor(start / CORRELATION_WINDOW_SECONDS) * CORRELATION_WINDOW_SECONDS,
+            guids={str(g).casefold() for g in guids if isinstance(g, str) and g},
+        )
+
+    def _correlate(self, record):
+        """Link this C2 window to the previous window of the same process and destination.
+
+        Read-only and order independent: the chain is rebuilt from stored evidence
+        each time, so processing order inside a tick cannot change the group.
+        Same destination without a shared process GUID is reported, never merged.
+        """
+        me = self._c2_identity(record)
+        if me is None:
+            return None
+        own = record["incident"]["incident_id"]
+        by_bucket = {}
+        for row in self.db.execute(
+            "SELECT id,body FROM incidents WHERE id!=? "
+            "AND json_extract(body,'$.incident.family_hint')='c2'", (own,),
+        ).fetchall():
+            other = self._c2_identity(json.loads(row["body"]))
+            if other and other["asset"] == me["asset"]:
+                by_bucket.setdefault(other["bucket"], []).append((row["id"], other))
+
+        def previous(current):
+            same_target = [
+                (key, other) for key, other in sorted(
+                    by_bucket.get(current["bucket"] - CORRELATION_WINDOW_SECONDS, [])
+                )
+                if current["target"] and other["target"] == current["target"]
+            ]
+            linked = [(k, o) for k, o in same_target if current["guids"] & o["guids"]]
+            return (linked[0] if linked else None), [k for k, _ in same_target]
+
+        link, unverified = previous(me)
+        chain, shared, current = [], set(), me
+        while link and len(chain) < CORRELATION_MAX_CHAIN:
+            if not chain:
+                shared = me["guids"] & link[1]["guids"]
+            chain.append(link[0])
+            current = link[1]
+            link, _ = previous(current)
+        relation = SAME_PROCESS if chain else (UNVERIFIED_PROCESS if unverified else None)
+        return dict(
+            group_id=chain[-1] if chain else own,
+            relation=relation,
+            previous_incident_id=chain[0] if chain else None,
+            related_incident_ids=chain,
+            unverified_related_incident_ids=[] if chain else unverified,
+            shared_process_guids=sorted(shared),
+            window_start=datetime.fromtimestamp(me["bucket"], UTC).isoformat(),
+        )
+
+    def _related_active_job(self, endpoint, target, correlation):
+        """Active block of the same target created for an earlier window of this chain."""
+        if not correlation or correlation.get("relation") != SAME_PROCESS:
+            return None
+        chain = set(correlation["related_incident_ids"])
+        for row in self.db.execute(
+            "SELECT body FROM jobs WHERE endpoint=? AND action='block_ip' AND target=? "
+            "AND status NOT IN ('ROLLED_BACK','EXPIRED_UNDELIVERED',"
+            "'CANCELLED_UNDELIVERED','NO_MUTATION')",
+            (endpoint, target),
+        ).fetchall():
+            job = json.loads(row["body"])
+            if job.get("incident_id") in chain:
+                return job
+        return None
+
     def _evaluate(self, record):
         row = record["incident"]
         reasons = []
         probability, prediction = None, None
+        ood_features = []
         family = row.get("family_hint")
         endpoint = self.asset_to_endpoint.get(row.get("asset_id", "").casefold())
         if row.get("feature_schema_version") != "features-v5-http-v1":
@@ -688,7 +798,8 @@ class Control:
                 raise ValueError("invalid model probability")
             if not prediction or probability < self.config.get("probability_floor", 0.9):
                 reasons.append("model_probability_below_lab_floor")
-            if result.get("out_of_distribution_features"):
+            ood_features = sorted(result.get("out_of_distribution_features") or [])
+            if ood_features:
                 reasons.append("outside_development_feature_support")
         else:
             reasons.append("unknown_family")
@@ -723,6 +834,9 @@ class Control:
             family=family,
             probability_malicious=probability,
             development_prediction=prediction,
+            # Audit which features left the 24-run development support. With any of
+            # them the probability is an extrapolation, not a measured accuracy.
+            out_of_distribution_features=ood_features,
             risk=risk,
             threat_intelligence="UNKNOWN",
             observed_sources=sorted(sources),
@@ -730,6 +844,7 @@ class Control:
             target=target,
             reasons=sorted(set(reasons)),
             disposition="ASSISTED" if reasons else "LAB_AUTO_CANDIDATE",
+            correlation=self._correlate(record),
             decided_at=time.time(),
             **FLAGS,
         )
@@ -739,16 +854,48 @@ class Control:
         return float(row[0]) if row else None
 
     @contextmanager
-    def _try_live_lock(self, required=True):
+    def _try_live_lock(self, required=True, *, timeout=0.0, operation=None):
+        """Acquire live.lock after control.lock (the only nesting order in this process).
+
+        No thread ever waits for control.lock while holding live.lock (ingest, transport
+        and finalize take live.lock alone), so a bounded wait here cannot deadlock.
+        """
         if self.live is None or not required:
             yield True
             return
-        acquired = self.live.lock.acquire(blocking=False)
+        lock = self.live.lock
+        acquired = lock.acquire(timeout=timeout) if timeout > 0 else lock.acquire(blocking=False)
+        previous = None
+        if acquired and operation:
+            previous = getattr(self.live, "lock_holder", None)
+            self.live.lock_holder = {"operation": operation, "since": time.monotonic()}
         try:
             yield acquired
         finally:
             if acquired:
-                self.live.lock.release()
+                if operation:
+                    self.live.lock_holder = previous
+                lock.release()
+
+    def _busy_approval_error(self, incident_id):
+        """Explain a refused approval: who held the live lock, and that nothing changed."""
+        holder = getattr(self.live, "lock_holder", None) or {}
+        operation = holder.get("operation", "unknown")
+        since = holder.get("since")
+        held = round(time.monotonic() - since, 1) if isinstance(since, (int, float)) else None
+        print(json.dumps({
+            "status": "APPROVAL_LIVE_LOCK_BUSY",
+            "incident_id": incident_id if isinstance(incident_id, str) else None,
+            "waited_seconds": self.approval_lock_timeout,
+            "holder_operation": operation,
+            "holder_seconds": held,
+        }), flush=True)
+        held_text = f" for {held}s" if held is not None else ""
+        return ValueError(
+            f"{BUSY_APPROVAL}: live evidence lock still held by {operation}{held_text} "
+            f"after waiting {self.approval_lock_timeout:g}s; no operation was created, "
+            "retrying the same approval is safe"
+        )
 
     def _live_auto_guard(self, record):
         """Called under control lock and live lock, never from untrusted replay routes."""
@@ -832,6 +979,19 @@ class Control:
                             if reason:
                                 decision["reasons"].append(reason)
                                 decision["disposition"] = "ASSISTED"
+                            elif duplicate := self._related_active_job(
+                                decision["endpoint_id"],
+                                decision["target"],
+                                decision.get("correlation"),
+                            ):
+                                decision["reasons"].append("c2_duplicate_of_active_operation")
+                                decision["duplicate_of_operation_id"] = duplicate["operation_id"]
+                                decision["disposition"] = "ASSISTED"
+                                self.audit("DUPLICATE_SUPPRESSED", {
+                                    "incident_id": row["id"],
+                                    "operation_id": duplicate["operation_id"],
+                                    "related_incident_id": duplicate["incident_id"],
+                                })
                             else:
                                 try:
                                     job = self._new_job(

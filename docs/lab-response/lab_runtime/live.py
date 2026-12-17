@@ -21,7 +21,7 @@ from ml.context import load_baseline, verify_baseline_capture
 from ml.feature_pipeline import _family
 from ml.http_features import HTTP_SCHEMA_VERSION
 from ml.http_pipeline import ROOT, _collection_config
-from ml.telemetry import event_time, suricata_payload, windows_fields
+from ml.telemetry import event_time, process_guid, suricata_payload, windows_fields
 
 from .wire import MAX_BODY, MAX_RECORDS, canonical
 from .wire import sign_envelope as sign_envelope
@@ -85,6 +85,9 @@ class LiveAdapter:
         self.path = self.root / "live.sqlite3"
         self.clock = clock
         self.lock = threading.RLock()
+        # Diagnostic only: which live operation currently holds ``lock`` and since when
+        # (monotonic). Lets a refused approval name the owner instead of a bare "busy".
+        self.lock_holder = None
         self.features = LiveFeatureStateStore(
             self.root / "feature-state.sqlite3", feature_profile=HTTP_SCHEMA_VERSION
         )
@@ -231,9 +234,12 @@ class LiveAdapter:
         started = time.monotonic()
         with self.lock:
             acquired = time.monotonic()
+            previous = self.lock_holder
+            self.lock_holder = {"operation": operation, "since": acquired}
             try:
                 yield
             finally:
+                self.lock_holder = previous
                 finished = time.monotonic()
                 wait = acquired - started
                 hold = finished - acquired
@@ -857,7 +863,7 @@ class LiveAdapter:
         A late input since ARM conservatively stops the authorization epoch, even
         if the background reconciliation cursor has not yet reached that window.
         """
-        with self.lock:
+        with self.timed_lock("dispatch_snapshot"):
             with self.connection() as db:
                 if db.execute(
                     "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
@@ -960,6 +966,15 @@ class LiveAdapter:
         ):
             sources.append("suricata")
         record["observed_sources"] = [] if unproven_native else sources
+        # C02: native Sysmon process identities that made this window's network
+        # observations. Control uses them to link consecutive windows of one
+        # process; they never relax a gate or change any feature.
+        record["network_process_guids"] = [] if unproven_native else sorted({
+            guid
+            for raw in members
+            if self._native_source(raw) == "sysmon" and windows_fields(raw)[0] in {"3", "22"}
+            and (guid := process_guid(windows_fields(raw)[2]))
+        })
         sids = {
             str(windows_fields(a)[2].get("targetUserSid", ""))
             for a in members

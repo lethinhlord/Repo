@@ -257,6 +257,24 @@ def read_case(source, event):
     return record, decision, job, job_doc, list(reversed(receipts))
 
 
+OOD_FEATURE = re.compile(r"[a-z0-9_]{1,64}", re.ASCII)
+
+
+def ood_lines(decision):
+    """A probability outside the development support is an extrapolation, not accuracy."""
+    if "outside_development_feature_support" not in (decision.get("reasons") or []):
+        return []
+    features = [
+        name for name in decision.get("out_of_distribution_features") or []
+        if isinstance(name, str) and OOD_FEATURE.fullmatch(name)
+    ][:6]
+    lines = ["Cảnh báo · Ngoài miền dữ liệu huấn luyện: xác suất chỉ tham khảo, "
+             "không phải độ chính xác của hệ thống"]
+    if features:
+        lines.append("Đặc trưng ngoài miền · " + ", ".join(features))
+    return lines
+
+
 def context(record, decision):
     observation = record.get("incident", {})
     families = {"c2": "HTTP C2", "account": "Tài khoản Windows"}
@@ -277,6 +295,7 @@ def context(record, decision):
     lines.append(f"Risk · {fmt_score(decision.get('risk'))}")
     if number(decision.get("probability_malicious"), 1):
         lines.append(f"Xác suất · {fmt_score(decision['probability_malicious'])}")
+        lines.extend(ood_lines(decision))
     if number(severity, 15):
         lines.append(f"Severity nguồn · {severity:g}/15")
     if quality in ("COMPLETE", "PARTIAL"):
@@ -297,6 +316,49 @@ def context(record, decision):
         lines.append(f"Cửa sổ UTC\n{start}\n{end}")
     if counters:
         lines.append("Tín hiệu thu được  " + " · ".join(counters))
+    lines.extend(evidence_gap_lines(observation, quality))
+    lines.extend(correlation_lines(decision))
+    return lines
+
+
+DETAIL_REASON = re.compile(
+    r"(?:http-evidence|flow-evidence|flow|evidence-counts):[a-z0-9_=,]{1,96}"
+)
+
+
+def evidence_gap_lines(observation, quality):
+    """C01: show which evidence check failed, not only that a mask is unknown."""
+    if quality != "PARTIAL":
+        return []
+    reasons = observation.get("review_reasons") or []
+    detail = sorted({r for r in reasons if isinstance(r, str) and DETAIL_REASON.fullmatch(r)})
+    return ["Lý do thiếu bằng chứng · " + ", ".join(detail[:6])] if detail else []
+
+
+def correlation_lines(decision):
+    """C02: link consecutive windows only as proven by Control (same process + destination)."""
+    correlation = decision.get("correlation")
+    if not isinstance(correlation, dict):
+        return []
+    lines = []
+    previous, group = correlation.get("previous_incident_id"), correlation.get("group_id")
+    if (correlation.get("relation") == "same_process_and_destination"
+            and all(isinstance(x, str) and INCIDENT.fullmatch(x) for x in (previous, group))):
+        lines.append(f"Chuỗi sự cố · nối tiếp {previous} (cùng tiến trình, cùng đích)")
+        lines.append(f"Nhóm sự cố · {group}")
+    elif correlation.get("relation") == "same_destination_unverified_process":
+        related = [
+            x for x in correlation.get("unverified_related_incident_ids") or []
+            if isinstance(x, str) and INCIDENT.fullmatch(x)
+        ]
+        if related:
+            lines.append(
+                "Có thể liên quan · " + ", ".join(related[:3])
+                + " (cùng đích, chưa xác minh cùng tiến trình)"
+            )
+    operation = decision.get("duplicate_of_operation_id")
+    if isinstance(operation, str) and OPERATION.fullmatch(operation):
+        lines.append(f"Không tạo tác vụ trùng · đang chặn bởi {operation}")
     return lines
 
 
@@ -614,6 +676,13 @@ def operator_control(cfg, event, decision, job, job_doc, command, anchor):
         try:
             result = control(approve_route, body)
         except ControlError as error:
+            if str(error).startswith("live:busy_retry"):
+                # The service waited for its live evidence lock and created nothing.
+                return ("Dịch vụ đang ghi hoặc đối chiếu bằng chứng nên chưa duyệt được. "
+                        "Chưa tạo tác vụ nào; bấm Thử duyệt lại sau vài giây.\n"
+                        f"Chi tiết: {error}"), buttons(
+                    anchor, [("Thử duyệt lại", "confirm_approve")], [("Quay lại", "cancel")]
+                )
             return f"Duyệt bị từ chối: {error}", None
         return (f"Đã duyệt. Thẩm quyền {result.get('authority')}, mã tác vụ "
                 f"{result.get('operation_id')}. Chờ biên nhận của Executor."), None

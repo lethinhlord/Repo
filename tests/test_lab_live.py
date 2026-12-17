@@ -489,11 +489,14 @@ def test_forwarder_rotation_fails_without_skipping(tmp_path):
             "state_dir": str(tmp_path / "state"),
         }
     )
-    archives.rename(tmp_path / "rotated")
+    # Rotation whose old bytes are gone (not held open, not renamed, not compressed):
+    # the stream must stop for review instead of silently starting elsewhere.
+    archives.unlink()
     archives.write_bytes(b'{"new":1}\n')
     with pytest.raises(ValueError, match="rotat|truncat"):
         instance.prepare()
     assert json.loads(instance.review.read_text())["reason"] == "ARCHIVES_ROTATED_OR_TRUNCATED"
+    assert not instance.spool.exists()
     restarted = forward.Forwarder(instance.config)
     with pytest.raises(ValueError, match="review"):
         restarted.prepare()
@@ -535,10 +538,16 @@ def test_forwarder_signed_eof_heartbeat_detects_partial_and_rotation(tmp_path):
     assert marks[-1]["eof"] is False and marks[-1]["healthy"] is True
     archives.rename(tmp_path / "archives.rotated")
     archives.write_bytes(b'{"new":1}\n')
+    # The renamed file still holds this stream: healthy, but never claimed as EOF.
     instance.heartbeat(sender=acknowledge)
+    assert marks[-1]["eof"] is False and marks[-1]["healthy"] is True
+    assert not instance.review.exists()
+    (tmp_path / "archives.rotated").unlink()
+    restarted = forward.Forwarder(instance.config)
+    restarted.heartbeat(sender=acknowledge)
     assert marks[-1]["healthy"] is False
     assert marks[-1]["reason"] == "ARCHIVES_ROTATED_OR_TRUNCATED"
-    assert instance.review.exists()
+    assert restarted.review.exists()
 
 
 def test_busy_forwarder_emits_watermark_after_acknowledged_batch(tmp_path, monkeypatch):
@@ -1600,3 +1609,42 @@ def test_v6_overdue_heartbeat_precedes_next_batch(
         "prepare",
         "deliver",
     ]
+
+
+@pytest.mark.parametrize("spoofed", [False, True])
+def test_c2_record_carries_native_network_process_guids(enrolled_live, spoofed):
+    """C02: Control links windows only on the native Sysmon process GUID."""
+    adapter, current, start = enrolled_live
+    records = []
+    events = [
+        ("net-1", "Microsoft-Windows-Sysmon", "{AAAA0000-0000-0000-0000-000000000001}"),
+        ("net-2", "Microsoft-Windows-Sysmon", "{aaaa0000-0000-0000-0000-000000000001}"),
+    ]
+    if spoofed:
+        events.append(("net-3", "Spoofed-Provider", "{BBBB0000-0000-0000-0000-000000000002}"))
+    for offset, (native_id, provider, guid) in enumerate(events):
+        raw = raw_event(f"2026-11-28T00:05:2{offset}Z", native_id=native_id, event_id="3")
+        raw["location"] = "Microsoft-Windows-Sysmon/Operational"
+        raw["data"]["win"]["system"].update(
+            providerName=provider, channel="Microsoft-Windows-Sysmon/Operational"
+        )
+        raw["data"]["win"]["eventdata"] = {
+            "processGuid": guid, "image": "C:\\Program Files\\Contoso\\updater.exe",
+            "sourceIp": "10.20.0.10", "sourcePort": str(50001 + offset), "protocol": "tcp",
+            "destinationIp": "10.40.0.10", "destinationPort": "8081", "initiated": "true",
+            "utcTime": f"2026-11-28 00:05:2{offset}.000",
+        }
+        records.append({"offset": 1000 + offset, "raw": raw})
+    adapter.ingest({"stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc", "records": records})
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    results = {r["incident"]["family_hint"]: r for r in adapter.finalize()}
+    c2 = results["c2"]
+    # GUIDs are case-insensitive and de-duplicated. A spoofed provider is not
+    # native proof: the record is held for review and contributes no identity.
+    if spoofed:
+        assert "live:unproven_native_source" in c2["incident"]["review_reasons"]
+        assert c2["network_process_guids"] == []
+    else:
+        assert c2["network_process_guids"] == ["{aaaa0000-0000-0000-0000-000000000001}"]
+    assert results["account"]["network_process_guids"] == []

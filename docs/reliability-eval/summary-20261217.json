@@ -1,0 +1,485 @@
+{
+ "scope": "SYNTHETIC_INDEPENDENT_LABELLED_MEASUREMENT_ONLY",
+ "model_sha256": "1831f7125e68944f8426467a29b9e4efec33f33eb7ae346318bb9467f966b0d0",
+ "model_version": "development-20261127T154124Z",
+ "thresholds": {
+  "account": 0.5217420992496822,
+  "c2": 0.44154221720395004
+ },
+ "seed": "20261217",
+ "per_scenario": 15,
+ "account": {
+  "model_only": {
+   "n": 315,
+   "tp": 135,
+   "fp": 67,
+   "fn": 15,
+   "tn": 98,
+   "precision": 0.668,
+   "recall": 0.9,
+   "false_positive_rate": 0.406
+  },
+  "in_development_support": {
+   "n": 101,
+   "tp": 36,
+   "fp": 7,
+   "fn": 0,
+   "tn": 58,
+   "precision": 0.837,
+   "recall": 1.0,
+   "false_positive_rate": 0.108
+  },
+  "outside_development_support": {
+   "n": 214,
+   "tp": 99,
+   "fp": 60,
+   "fn": 15,
+   "tn": 40,
+   "precision": 0.623,
+   "recall": 0.868,
+   "false_positive_rate": 0.6
+  },
+  "false_alerts": 67,
+  "false_alerts_flagged_ood": 60,
+  "ood_rate_as_live": 1.0,
+  "ood_rate_enrolled": 0.679,
+  "scenarios": [
+   {
+    "scenario": "B01 console logon, admin split token (2x4624 <1s) [A03]",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 1.0,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B02 single console logon (1x4624)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9976,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B03 single SMB share access (1x4624 type 3)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9981,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B04 one typo then success, console",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.333,
+    "median_probability": 0.3041,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   },
+   {
+    "scenario": "B05 two typos then success @20s (training-like)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.1266,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   },
+   {
+    "scenario": "B06 RDP logon + reconnect",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0521,
+    "ood_rate_enrolled": 0.667,
+    "ood_features": {
+     "attempt_rate_per_minute": 10
+    }
+   },
+   {
+    "scenario": "B07 mapped drive reconnects (4x type 3, minutes)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0183,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B08 stale saved password (3 fails @60s)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0352,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B09 shared kiosk, 3 users @30s",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0477,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   },
+   {
+    "scenario": "B10 SMB session burst (4x4624 type 3 in 2s)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 1.0,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "B11 admin console after 1 typo (fail + 2x4624)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.133,
+    "median_probability": 0.3715,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   },
+   {
+    "scenario": "M01 SMB guessing 9 fail + 2 success ~1s (netexec-like)",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 1.0,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "M02 SMB 3 fail + 1 success in ~6s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9821,
+    "ood_rate_enrolled": 0.867,
+    "ood_features": {
+     "attempt_rate_per_minute": 13
+    }
+   },
+   {
+    "scenario": "M03 low-and-slow guessing 6 fails @40s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0361,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "failure_window_seconds": 15,
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "M04 password spray, 3 accounts x1 fail",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9619,
+    "ood_rate_enrolled": 0.067,
+    "ood_features": {
+     "attempt_rate_per_minute": 1
+    }
+   },
+   {
+    "scenario": "M05 spray 5 accounts + 1 success",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9965,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "unique_target_account_count": 15,
+     "attempt_rate_per_minute": 11
+    }
+   },
+   {
+    "scenario": "M06 console brute 5 fail + success @2s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.984,
+    "ood_rate_enrolled": 0.667,
+    "ood_features": {
+     "attempt_rate_per_minute": 10
+    }
+   },
+   {
+    "scenario": "M07 RDP guessing 8 fails @1.5s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9996,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "M08 credential stuffing 20 fails/60s, 4 users",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9999,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "failed_login_count": 15,
+     "unique_target_account_count": 15
+    }
+   },
+   {
+    "scenario": "M09 quick guess 1 fail + 1 success (08:41-like)",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 1.0,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "attempt_rate_per_minute": 15
+    }
+   },
+   {
+    "scenario": "M10 guessing 2 fails + success over 10s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.7131,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   }
+  ]
+ },
+ "c2": {
+  "model_only": {
+   "n": 210,
+   "tp": 74,
+   "fp": 0,
+   "fn": 31,
+   "tn": 105,
+   "precision": 1.0,
+   "recall": 0.705,
+   "false_positive_rate": 0.0
+  },
+  "in_development_support": {
+   "n": 40,
+   "tp": 28,
+   "fp": 0,
+   "fn": 0,
+   "tn": 12,
+   "precision": 1.0,
+   "recall": 1.0,
+   "false_positive_rate": 0.0
+  },
+  "outside_development_support": {
+   "n": 170,
+   "tp": 46,
+   "fp": 0,
+   "fn": 31,
+   "tn": 93,
+   "precision": 1.0,
+   "recall": 0.597,
+   "false_positive_rate": 0.0
+  },
+  "false_alerts": 0,
+  "false_alerts_flagged_ood": 0,
+  "ood_rate_as_live": 1.0,
+  "ood_rate_enrolled": 0.81,
+  "scenarios": [
+   {
+    "scenario": "CB01 updater health poll GET 30s +-5%",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0284,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "dominant_tcp_mean_interval_seconds": 15,
+     "dominant_tcp_duration_seconds": 15,
+     "http_post_fraction": 15
+    }
+   },
+   {
+    "scenario": "CB02 browser irregular API, mixed methods",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0274,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "dominant_tcp_mean_interval_seconds": 15,
+     "http_response_bytes_log1p": 15,
+     "flow_upload_fraction": 15
+    }
+   },
+   {
+    "scenario": "CB03 single large download (2 GET)",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0284,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "tcp_connection_count": 15,
+     "dominant_tcp_order_available": 15,
+     "dominant_tcp_interval_cv": 15
+    }
+   },
+   {
+    "scenario": "CB04 telemetry POST every 60s +-10%",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0713,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "dominant_tcp_mean_interval_seconds": 15,
+     "dominant_tcp_duration_seconds": 15,
+     "http_post_fraction": 15
+    }
+   },
+   {
+    "scenario": "CB05 REST poll GET 5s +-20%",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.028,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "tcp_connection_count": 15,
+     "http_transaction_count": 15,
+     "http_post_fraction": 15
+    }
+   },
+   {
+    "scenario": "CB06 training-like health poll GET/POST 10s",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.4104,
+    "ood_rate_enrolled": 0.2,
+    "ood_features": {
+     "dominant_tcp_interval_alternation": 3
+    }
+   },
+   {
+    "scenario": "CB07 API burst, 6 calls in 3s",
+    "label": 0,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0291,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "dominant_tcp_mean_interval_seconds": 15,
+     "dominant_tcp_duration_seconds": 15,
+     "http_post_fraction": 15
+    }
+   },
+   {
+    "scenario": "CM01 curl beacon 5s +-30% GET/POST (training-like)",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9822,
+    "ood_rate_enrolled": 0.0,
+    "ood_features": {}
+   },
+   {
+    "scenario": "CM02 implant 1 process, 10s +-30%, mostly GET",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.1949,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "http_post_fraction": 14,
+     "tcp_connection_count": 13,
+     "http_transaction_count": 13
+    }
+   },
+   {
+    "scenario": "CM03 slow beacon 60s +-20%",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9799,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "dominant_tcp_mean_interval_seconds": 15,
+     "dominant_tcp_duration_seconds": 15,
+     "http_response_bytes_log1p": 15
+    }
+   },
+   {
+    "scenario": "CM04 fast beacon 1s +-50%",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9693,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "tcp_connection_count": 15,
+     "dominant_tcp_mean_interval_seconds": 15,
+     "http_transaction_count": 15
+    }
+   },
+   {
+    "scenario": "CM05 GET-only tasking beacon 8s +-25%",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 0.0,
+    "median_probability": 0.0661,
+    "ood_rate_enrolled": 1.0,
+    "ood_features": {
+     "http_post_fraction": 15,
+     "http_method_switch_fraction": 15,
+     "http_response_bytes_log1p": 15
+    }
+   },
+   {
+    "scenario": "CM06 staged exfil, large POST 3-12s",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 1.0,
+    "median_probability": 0.9823,
+    "ood_rate_enrolled": 0.933,
+    "ood_features": {
+     "flow_total_bytes_cv": 8,
+     "http_response_bytes_log1p": 7,
+     "flow_upload_fraction": 1
+    }
+   },
+   {
+    "scenario": "CM07 powershell beacon 7s +-40%",
+    "label": 1,
+    "n": 15,
+    "alert_rate": 0.933,
+    "median_probability": 0.6721,
+    "ood_rate_enrolled": 0.2,
+    "ood_features": {
+     "dominant_tcp_interval_alternation": 3
+    }
+   }
+  ]
+ }
+}

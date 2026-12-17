@@ -13,6 +13,8 @@ Thực hiện các phần theo thứ tự; không ghép lệnh từ runbook coll
 | `check-n8n.py` | Kiểm tra first-owner, giữ database/key qua recreate và workflow gọi shared network bằng credential thật trong môi trường riêng |
 | `capture-baseline.py` | Thu các native Archives record hoàn chỉnh mới sau EOF |
 | `install-forwarder.sh` | Cài reader Archives trên Wazuh manager dưới tài khoản riêng |
+| `upgrade-forwarder.sh` | Cập nhật code forwarder đang chạy, giữ nguyên checkpoint; xem `FORWARDER-ROTATION.md` |
+| `FORWARDER-ROTATION.md` | Xoay vòng Archives lúc 00:00, kiểm kê khoảng trống, phục hồi có kiểm soát |
 | `labctl.py` | Operator CLI qua TLS: kiểm tra trạng thái, arm/disarm, thử chức năng, review-account, approve-account và export |
 
 Tag `lab-response-v1.0.3` gồm các sửa đổi của Kiên đến `3f61541` và quy trình

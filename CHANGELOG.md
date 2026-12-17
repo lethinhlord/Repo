@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — 2026-12-17
+
+### Fixed
+
+- Account scope: treat `NT AUTHORITY\ANONYMOUS LOGON` (SID `S-1-5-7`, all three
+  fields required) as a proven OS identity, like DWM/UMFD virtual sessions. An SMB
+  null session from the same source no longer joins the human account window,
+  inflates `unique_target_account_count`, or forces `context:unknown_account_history`
+  -> PARTIAL. The record stays auditable in its own non-actionable incident.
+  Thresholds, model, window and approval blockers are unchanged.
+
 ## collection-v4.0.0-candidate.2 — 2026-11-08
 
 ### Fixed

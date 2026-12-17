@@ -262,6 +262,14 @@ def account_observation_eligible(
         domain == "font driver host"
         and re.fullmatch(r"umfd-\d+", user)
         and re.fullmatch(r"s-1-5-96-\d+-\d+", sid)
+    ) or (
+        # Well-known null-session principal (S-1-5-7), e.g. SMB/NTLM negotiation
+        # from a network client. It is not an enrollable or disableable human
+        # account; all three fields must agree, so a local account merely named
+        # "ANONYMOUS LOGON" (S-1-5-21-...) remains observable.
+        domain == "nt authority"
+        and user == "anonymous logon"
+        and sid == "s-1-5-7"
     )
     return not virtual_session
 
