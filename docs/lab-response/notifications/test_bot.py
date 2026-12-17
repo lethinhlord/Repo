@@ -259,6 +259,43 @@ class OperatorControlTests(unittest.TestCase):
             {"family": "account"}, None, None, "reject", 10)
         self.assertIn("từ chối", details)
 
+    def test_partial_c2_names_the_failed_evidence_check(self):
+        record = {"incident": {
+            "observation_quality": "PARTIAL",
+            "review_reasons": [
+                "context:ok", "flow:missing_final_counters",
+                "http-evidence:connection_without_transaction",
+                "evidence-counts:tcp=6,http=5,http_unbound=0,flow=5", "<b>x</b>",
+            ],
+        }}
+        lines = bot.context(record, {"family": "c2"})
+        gap = [line for line in lines if line.startswith("Lý do thiếu bằng chứng")]
+        self.assertEqual(gap, [
+            "Lý do thiếu bằng chứng · evidence-counts:tcp=6,http=5,http_unbound=0,flow=5, "
+            "flow:missing_final_counters, http-evidence:connection_without_transaction"
+        ])
+        record["incident"]["observation_quality"] = "COMPLETE"
+        lines = bot.context(record, {"family": "c2"})
+        self.assertFalse([line for line in lines if line.startswith("Lý do thiếu")])
+
+    def test_consecutive_c2_window_shows_chain_and_suppressed_duplicate(self):
+        decision = {"family": "c2", "duplicate_of_operation_id":
+                    "3de8d818-40b5-46e4-8fe8-e977fa7a0ad1", "correlation": {
+                        "relation": "same_process_and_destination",
+                        "previous_incident_id": "INC-FV3-2FB054D06E16",
+                        "group_id": "INC-FV3-2FB054D06E16"}}
+        lines = bot.context({"incident": {}}, decision)
+        self.assertIn("Chuỗi sự cố · nối tiếp INC-FV3-2FB054D06E16 (cùng tiến trình, cùng đích)",
+                      lines)
+        self.assertIn("Không tạo tác vụ trùng · đang chặn bởi "
+                      "3de8d818-40b5-46e4-8fe8-e977fa7a0ad1", lines)
+        decision = {"family": "c2", "correlation": {
+            "relation": "same_destination_unverified_process",
+            "unverified_related_incident_ids": ["INC-FV3-2FB054D06E16", "bad id"]}}
+        lines = bot.context({"incident": {}}, decision)
+        self.assertIn("Có thể liên quan · INC-FV3-2FB054D06E16 "
+                      "(cùng đích, chưa xác minh cùng tiến trình)", lines)
+
 
 if __name__ == "__main__":
     unittest.main()

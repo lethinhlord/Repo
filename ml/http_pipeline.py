@@ -136,16 +136,25 @@ def aggregate_http_alerts(alerts, **kwargs) -> HttpFeatureBatchResponse:
                     minutes=kwargs.get("window_minutes", 5),
                 )
             ]
+            diagnostics: list[str] = []
             extra = derive_http_features(
                 [*members, *native],
                 proof,
                 config,
                 window_minutes=kwargs.get("window_minutes", 5),
+                diagnostics=diagnostics,
             )
             for name in ("http_evidence_available", "flow_evidence_available"):
                 if extra[name] != 1:
                     reasons.append(f"http-profile:{name}:unknown")
                     missing.append(name)
+            if extra["http_evidence_available"] != 1 and extra["flow_evidence_available"] != 1:
+                # Flow bytes are only bound through proven HTTP transactions.
+                diagnostics.append("flow-evidence:requires_http_evidence")
+            if missing and diagnostics:
+                # Observability only: name the exact failed check (C01). These are
+                # added only to a record that is already PARTIAL for the same masks.
+                reasons.extend(diagnostics)
         payload = incident.model_dump()
         features = {**incident.features, **extra}
         payload.update(
