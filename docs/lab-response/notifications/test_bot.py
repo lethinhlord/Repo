@@ -259,6 +259,18 @@ class OperatorControlTests(unittest.TestCase):
             {"family": "account"}, None, None, "reject", 10)
         self.assertIn("từ chối", details)
 
+    def test_out_of_distribution_probability_is_labelled_as_extrapolation(self):
+        record = {"incident": {"features": {}}}
+        ood = {"family": "account", "risk": 0.595, "probability_malicious": 0.9999994,
+               "reasons": ["outside_development_feature_support"],
+               "out_of_distribution_features": ["attempt_rate_per_minute", "<b>x</b>"]}
+        lines = bot.context(record, ood)
+        probability = next(i for i, line in enumerate(lines) if line.startswith("Xác suất"))
+        self.assertIn("Ngoài miền dữ liệu huấn luyện", lines[probability + 1])
+        self.assertEqual(lines[probability + 2], "Đặc trưng ngoài miền · attempt_rate_per_minute")
+        in_domain = {**ood, "reasons": [], "out_of_distribution_features": []}
+        self.assertFalse(any("Ngoài miền" in line for line in bot.context(record, in_domain)))
+
 
 if __name__ == "__main__":
     unittest.main()
