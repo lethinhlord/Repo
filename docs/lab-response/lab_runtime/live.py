@@ -21,7 +21,7 @@ from ml.context import load_baseline, verify_baseline_capture
 from ml.feature_pipeline import _family
 from ml.http_features import HTTP_SCHEMA_VERSION
 from ml.http_pipeline import ROOT, _collection_config
-from ml.telemetry import event_time, suricata_payload, windows_fields
+from ml.telemetry import event_time, process_guid, suricata_payload, windows_fields
 
 from .wire import MAX_BODY, MAX_RECORDS, canonical
 from .wire import sign_envelope as sign_envelope
@@ -960,6 +960,15 @@ class LiveAdapter:
         ):
             sources.append("suricata")
         record["observed_sources"] = [] if unproven_native else sources
+        # C02: native Sysmon process identities that made this window's network
+        # observations. Control uses them to link consecutive windows of one
+        # process; they never relax a gate or change any feature.
+        record["network_process_guids"] = [] if unproven_native else sorted({
+            guid
+            for raw in members
+            if self._native_source(raw) == "sysmon" and windows_fields(raw)[0] in {"3", "22"}
+            and (guid := process_guid(windows_fields(raw)[2]))
+        })
         sids = {
             str(windows_fields(a)[2].get("targetUserSid", ""))
             for a in members

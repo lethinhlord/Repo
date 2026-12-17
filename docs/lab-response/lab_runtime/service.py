@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -33,6 +33,13 @@ OUT_OF_DISTRIBUTION_REASONS = frozenset({
 })
 TERMINAL = {"ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION"}
 RECEIPTS = {"PREPARED", "APPLIED", "ROLLED_BACK", "FAILED", "ROLLBACK_FAILED", "NO_MUTATION"}
+# C02: consecutive fixed windows of one C2 behaviour are separate incidents by
+# design (incident_id binds asset + 300 s bucket). Control links them only when
+# native evidence proves the same Sysmon process GUID and the same destination.
+CORRELATION_WINDOW_SECONDS = 300
+CORRELATION_MAX_CHAIN = 24
+SAME_PROCESS = "same_process_and_destination"
+UNVERIFIED_PROCESS = "same_destination_unverified_process"
 
 
 def canonical(value):
@@ -593,6 +600,15 @@ class Control:
                 return job
             if not -5 <= time.time() - instant(record["incident"]["end_time"]) <= 600:
                 raise ValueError("incident_not_fresh")
+            duplicate = self._related_active_job(
+                review["endpoint_id"], target, review.get("correlation")
+            )
+            if duplicate:
+                # Same process, same destination, block still active: one task only.
+                raise ValueError(
+                    "c2_duplicate_of_active_operation:"
+                    f"{duplicate['operation_id']}:{duplicate['incident_id']}"
+                )
             return self._new_job(
                 review["endpoint_id"],
                 "block_ip",
@@ -651,6 +667,88 @@ class Control:
             })
             return {"operation_id": operation, "status": status,
                     "rollback": "early_rollback_requested", **FLAGS}
+
+    @staticmethod
+    def _c2_identity(record):
+        row = record.get("incident") or {}
+        if row.get("family_hint") != "c2" or not row.get("start_time"):
+            return None
+        try:
+            start = instant(row["start_time"])
+        except (TypeError, ValueError):
+            return None
+        guids = record.get("network_process_guids") or []
+        return dict(
+            asset=str(row.get("asset_id", "")).casefold(),
+            target=(row.get("indicator_attribution") or {}).get("destination"),
+            bucket=math.floor(start / CORRELATION_WINDOW_SECONDS) * CORRELATION_WINDOW_SECONDS,
+            guids={str(g).casefold() for g in guids if isinstance(g, str) and g},
+        )
+
+    def _correlate(self, record):
+        """Link this C2 window to the previous window of the same process and destination.
+
+        Read-only and order independent: the chain is rebuilt from stored evidence
+        each time, so processing order inside a tick cannot change the group.
+        Same destination without a shared process GUID is reported, never merged.
+        """
+        me = self._c2_identity(record)
+        if me is None:
+            return None
+        own = record["incident"]["incident_id"]
+        by_bucket = {}
+        for row in self.db.execute(
+            "SELECT id,body FROM incidents WHERE id!=? "
+            "AND json_extract(body,'$.incident.family_hint')='c2'", (own,),
+        ).fetchall():
+            other = self._c2_identity(json.loads(row["body"]))
+            if other and other["asset"] == me["asset"]:
+                by_bucket.setdefault(other["bucket"], []).append((row["id"], other))
+
+        def previous(current):
+            same_target = [
+                (key, other) for key, other in sorted(
+                    by_bucket.get(current["bucket"] - CORRELATION_WINDOW_SECONDS, [])
+                )
+                if current["target"] and other["target"] == current["target"]
+            ]
+            linked = [(k, o) for k, o in same_target if current["guids"] & o["guids"]]
+            return (linked[0] if linked else None), [k for k, _ in same_target]
+
+        link, unverified = previous(me)
+        chain, shared, current = [], set(), me
+        while link and len(chain) < CORRELATION_MAX_CHAIN:
+            if not chain:
+                shared = me["guids"] & link[1]["guids"]
+            chain.append(link[0])
+            current = link[1]
+            link, _ = previous(current)
+        relation = SAME_PROCESS if chain else (UNVERIFIED_PROCESS if unverified else None)
+        return dict(
+            group_id=chain[-1] if chain else own,
+            relation=relation,
+            previous_incident_id=chain[0] if chain else None,
+            related_incident_ids=chain,
+            unverified_related_incident_ids=[] if chain else unverified,
+            shared_process_guids=sorted(shared),
+            window_start=datetime.fromtimestamp(me["bucket"], UTC).isoformat(),
+        )
+
+    def _related_active_job(self, endpoint, target, correlation):
+        """Active block of the same target created for an earlier window of this chain."""
+        if not correlation or correlation.get("relation") != SAME_PROCESS:
+            return None
+        chain = set(correlation["related_incident_ids"])
+        for row in self.db.execute(
+            "SELECT body FROM jobs WHERE endpoint=? AND action='block_ip' AND target=? "
+            "AND status NOT IN ('ROLLED_BACK','EXPIRED_UNDELIVERED',"
+            "'CANCELLED_UNDELIVERED','NO_MUTATION')",
+            (endpoint, target),
+        ).fetchall():
+            job = json.loads(row["body"])
+            if job.get("incident_id") in chain:
+                return job
+        return None
 
     def _evaluate(self, record):
         row = record["incident"]
@@ -735,6 +833,7 @@ class Control:
             target=target,
             reasons=sorted(set(reasons)),
             disposition="ASSISTED" if reasons else "LAB_AUTO_CANDIDATE",
+            correlation=self._correlate(record),
             decided_at=time.time(),
             **FLAGS,
         )
@@ -837,6 +936,19 @@ class Control:
                             if reason:
                                 decision["reasons"].append(reason)
                                 decision["disposition"] = "ASSISTED"
+                            elif duplicate := self._related_active_job(
+                                decision["endpoint_id"],
+                                decision["target"],
+                                decision.get("correlation"),
+                            ):
+                                decision["reasons"].append("c2_duplicate_of_active_operation")
+                                decision["duplicate_of_operation_id"] = duplicate["operation_id"]
+                                decision["disposition"] = "ASSISTED"
+                                self.audit("DUPLICATE_SUPPRESSED", {
+                                    "incident_id": row["id"],
+                                    "operation_id": duplicate["operation_id"],
+                                    "related_incident_id": duplicate["incident_id"],
+                                })
                             else:
                                 try:
                                     job = self._new_job(

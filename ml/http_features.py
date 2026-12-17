@@ -14,6 +14,7 @@ from ml.telemetry import (
     flow_connection_key,
     flow_counter_issues,
     linked_flow,
+    normalize_ip,
     process_guid,
     same_flow_direction,
     suricata_correlates,
@@ -110,6 +111,19 @@ def _transaction_order(items):
     return sorted(items, key=lambda x: x[1])
 
 
+def _transaction_problem(http) -> str | None:
+    """Name the first HTTP field that cannot be used, or None when usable."""
+    if not isinstance(http, dict):
+        return "transaction_without_http_fields"
+    if http.get("http_method") not in {"GET", "POST"}:
+        return "unsupported_http_method"
+    if type(http.get("length")) is not int or not 0 <= http["length"] <= 10**9:
+        return "response_length_missing_or_invalid"
+    if type(http.get("status")) is not int or not 100 <= http["status"] <= 599:
+        return "response_status_missing_or_invalid"
+    return None
+
+
 def correlate_http_transactions(transactions, winner, tolerance):
     """Bind HTTP transactions to proven TCP connections without guessing.
 
@@ -147,19 +161,27 @@ def correlate_http_transactions(transactions, winner, tolerance):
     return ordered, None
 
 
-def derive_http_features(alerts, proof, config, *, window_minutes: int = 5) -> dict[str, float]:
+def derive_http_features(
+    alerts, proof, config, *, window_minutes: int = 5, diagnostics: list[str] | None = None,
+) -> dict[str, float]:
     """Use only the dominant proven TCP stream and its complete native evidence.
 
     Zero descriptors with a zero availability mask mean unknown, not benign.
     Flow counters describe observed network bytes, including protocol headers.
     Parent context is bounded to this same bucket for portable online/offline parity.
+
+    ``diagnostics`` (optional) receives the exact check that left a mask unknown
+    (``http-evidence:*`` / ``flow-evidence:*``) plus observed counts. It is
+    observability only: feature values and masks are identical with or without it.
     """
     from datetime import UTC, datetime, timedelta
 
+    notes = diagnostics if diagnostics is not None else []
     result = dict.fromkeys(HTTP_FEATURES, 0.0)
     winner = dominant_tcp_conversation(list(proof.streams))
     winner = list({(x.network, x.process_instance.casefold()): x for x in winner}.values())
     if not winner:
+        notes.append("http-evidence:no_dominant_tcp_stream")
         return result
     result.update(_parent_features(alerts, winner, config["windows_agent_name"]))
     tolerance = config.get("correlation_window_seconds", 10)
@@ -180,20 +202,34 @@ def derive_http_features(alerts, proof, config, *, window_minutes: int = 5) -> d
         and at is not None
         and suricata_correlates(p, at, [x.network for x in winner], tolerance)
     ]
-    ordered, _ = correlate_http_transactions(transactions, winner, tolerance)
+    # HTTP to the same destination that binds to no connection of this window,
+    # e.g. a keep-alive connection opened in an earlier window. Counted only.
+    destinations = {
+        (normalize_ip(x.network.destination), x.network.destination_port) for x in winner
+    }
+    carried = sum(
+        1
+        for p, at in payloads.values()
+        if p.get("event_type") == "http"
+        and at is not None
+        and (normalize_ip(p.get("dest_ip")), p.get("dest_port")) in destinations
+        and not suricata_correlates(p, at, [x.network for x in winner], tolerance)
+    )
+    flow_count = sum(1 for p, _ in payloads.values() if p.get("event_type") == "flow")
+    counts = (
+        f"evidence-counts:tcp={len(winner)},http={len(transactions)},"
+        f"http_unbound={carried},flow={flow_count}"
+    )
+    ordered, why = correlate_http_transactions(transactions, winner, tolerance)
     if ordered is None:
+        notes.extend([f"http-evidence:{why}", counts])
         return result
     methods, lengths = [], []
     for p, _ in ordered:
         http = p.get("http")
-        if (
-            not isinstance(http, dict)
-            or http.get("http_method") not in {"GET", "POST"}
-            or type(http.get("length")) is not int
-            or not 0 <= http["length"] <= 10**9
-            or type(http.get("status")) is not int
-            or not 100 <= http["status"] <= 599
-        ):
+        problem = _transaction_problem(http)
+        if problem:
+            notes.extend([f"http-evidence:{problem}", counts])
             return result
         methods.append(http["http_method"])
         lengths.append(http["length"])
@@ -221,25 +257,33 @@ def derive_http_features(alerts, proof, config, *, window_minutes: int = 5) -> d
         int(min(x.network.timestamp for x in winner).timestamp()) // seconds * seconds, UTC
     )
     end = start + timedelta(minutes=window_minutes)
-    if not flows or flow_counter_issues(
+    if not flows:
+        notes.extend(["flow-evidence:no_linked_final_flow", counts])
+        return result
+    issues = flow_counter_issues(
         [p for p, _ in transactions] + flows, window_start=start, window_end=end
-    ):
+    )
+    if issues:
+        notes.extend([*(f"flow-evidence:{x.removeprefix('flow:')}" for x in issues), counts])
         return result
     finals = {}
     for flow in flows:
         key = flow_connection_key(flow)
         if not any(same_flow_direction(flow, p) for p, _ in transactions):
+            notes.extend(["flow-evidence:direction_unproven", counts])
             return result
         counters = (flow["flow"]["bytes_toserver"], flow["flow"]["bytes_toclient"])
         response_bytes = sum(
             p["http"]["length"] for p, _ in transactions if flow_connection_key(p) == key
         )
         if counters[0] <= 0 or counters[1] <= 0 or counters[1] < response_bytes:
+            notes.extend(["flow-evidence:implausible_counters", counts])
             return result
         if key in finals and finals[key] != counters:
             raise ValueError("conflicting final flow counters in HTTP evidence")
         finals[key] = counters
     if set(finals) != {flow_connection_key(p) for p, _ in transactions}:
+        notes.extend(["flow-evidence:connection_without_final_flow", counts])
         return result
     total = [sum(v) for v in finals.values()]
     size = sum(total)

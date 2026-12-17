@@ -316,6 +316,49 @@ def context(record, decision):
         lines.append(f"Cửa sổ UTC\n{start}\n{end}")
     if counters:
         lines.append("Tín hiệu thu được  " + " · ".join(counters))
+    lines.extend(evidence_gap_lines(observation, quality))
+    lines.extend(correlation_lines(decision))
+    return lines
+
+
+DETAIL_REASON = re.compile(
+    r"(?:http-evidence|flow-evidence|flow|evidence-counts):[a-z0-9_=,]{1,96}"
+)
+
+
+def evidence_gap_lines(observation, quality):
+    """C01: show which evidence check failed, not only that a mask is unknown."""
+    if quality != "PARTIAL":
+        return []
+    reasons = observation.get("review_reasons") or []
+    detail = sorted({r for r in reasons if isinstance(r, str) and DETAIL_REASON.fullmatch(r)})
+    return ["Lý do thiếu bằng chứng · " + ", ".join(detail[:6])] if detail else []
+
+
+def correlation_lines(decision):
+    """C02: link consecutive windows only as proven by Control (same process + destination)."""
+    correlation = decision.get("correlation")
+    if not isinstance(correlation, dict):
+        return []
+    lines = []
+    previous, group = correlation.get("previous_incident_id"), correlation.get("group_id")
+    if (correlation.get("relation") == "same_process_and_destination"
+            and all(isinstance(x, str) and INCIDENT.fullmatch(x) for x in (previous, group))):
+        lines.append(f"Chuỗi sự cố · nối tiếp {previous} (cùng tiến trình, cùng đích)")
+        lines.append(f"Nhóm sự cố · {group}")
+    elif correlation.get("relation") == "same_destination_unverified_process":
+        related = [
+            x for x in correlation.get("unverified_related_incident_ids") or []
+            if isinstance(x, str) and INCIDENT.fullmatch(x)
+        ]
+        if related:
+            lines.append(
+                "Có thể liên quan · " + ", ".join(related[:3])
+                + " (cùng đích, chưa xác minh cùng tiến trình)"
+            )
+    operation = decision.get("duplicate_of_operation_id")
+    if isinstance(operation, str) and OPERATION.fullmatch(operation):
+        lines.append(f"Không tạo tác vụ trùng · đang chặn bởi {operation}")
     return lines
 
 
