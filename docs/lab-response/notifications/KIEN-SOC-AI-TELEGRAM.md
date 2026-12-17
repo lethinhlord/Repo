@@ -107,7 +107,7 @@ python3 bin/relay.py --source "$ACCOUNT_DB" --queue state/replay-account.sqlite3
   --replay-incident INC-FV3-68CCC4E68938
 ```
 
-Kỳ vọng `replay delivered=3` và `replay delivered=4`. HTTP có **cấp tác vụ → áp dụng → hoàn tác**. Account có **cần xem xét → cấp tác vụ có người phê duyệt → áp dụng → hoàn tác**. Các tin ghi **KIỂM THỬ PHÁT LẠI**. Nếu còn `pending`, giữ hai file hàng đợi, kiểm tra lỗi node Telegram rồi chạy lại đúng lệnh sau khoảng chờ. Relay bỏ qua tin đã có xác nhận.
+Kỳ vọng `replay delivered=3` và `replay delivered=4`. HTTP có **cấp tác vụ → áp dụng → hoàn tác**. Account có **cần xem xét → cấp tác vụ có người phê duyệt → áp dụng → hoàn tác**. Các tin ghi **PHÁT LẠI BẰNG CHỨNG**. Nếu còn `pending`, giữ hai file hàng đợi, kiểm tra lỗi node Telegram rồi chạy lại đúng lệnh sau khoảng chờ. Relay bỏ qua tin đã có xác nhận.
 
 Dùng terminal thứ hai, điền ba biến từ nhóm thử và chạy tiến trình đọc nút. Gán lại `NOTIFY` và bốn biến đường dẫn SQLite nếu shell mới chưa có biến.
 
@@ -156,7 +156,7 @@ Giữ nguyên hồ sơ 4043 và 2398. Dùng các màn hình sau, ưu tiên lịc
 | **Mục 2.24.1, Wazuh** | Wazuh Dashboard → **Agents** → tìm `WIN11-TARGET`, `NET-SENSOR`. Giữ cột tên, trạng thái và thông tin nhận diện nguồn. Với HTTP 4043, dùng ảnh Archives đã lưu hoặc mở bản ghi gốc trên VM. Giữ cùng `flow_id`, cổng nguồn **65401** và loại `http`/`flow` trong hai ảnh nếu cần. Nếu Discover chỉ có Alerts, dùng bằng chứng Archives. |
 | **Mục 2.24.4, dịch vụ và Executor** | Trên SOC-AI dùng màn hình quản trị Docker đã có → Containers → chọn dịch vụ điều khiển và n8n. Giữ tên container, image và trạng thái. Trên Windows mở **Task Scheduler → Task Scheduler Library**, tìm tác vụ Executor đã cài và giữ tên, trạng thái, lần chạy gần nhất. Tách ảnh Linux/Windows. |
 | **Mục 2.25.3, workflow Telegram** | n8n → **Workflows → DATN Lab Response Notifications → Editor**. Chụp canvas đủ 3 node nối nhau. Chụp thêm node **Send status to SOC**, để thấy Resource, Operation và Inline Keyboard. Che Credential, Chat ID và mọi giá trị xác thực. |
-| **Mục 3.23, HTTP 4043** | Mở nhóm thử → tìm `INC-FV3-7E7DD214BA6A`. Chụp tin **Tự động trong lab** cùng giờ UTC+07, mã tác vụ và cách xử lý Windows Firewall. Chụp hồ sơ và trang 2/15 sau khi bấm **Trang tiếp**. Giữ số trang, cổng 65401 và flow_id khi xuất hiện. Chụp thêm tệp TXT có tên ca và SHA-256. |
+| **Mục 3.23, HTTP 4043** | Mở nhóm thử → tìm `INC-FV3-7E7DD214BA6A`. Chụp tin **AI tự động phản ứng** cùng giờ UTC+07, mã tác vụ và cách xử lý Windows Firewall. Chụp hồ sơ và trang 2/15 sau khi bấm **Trang tiếp**. Giữ số trang, cổng 65401 và flow_id khi xuất hiện. Chụp thêm tệp TXT có tên ca và SHA-256. |
 | **Mục 3.23, Account 2398** | Tìm `INC-FV3-68CCC4E68938`. Chụp tin **Người vận hành phê duyệt** và ngày giờ. Mở **Hồ sơ sự cố**, giữ Risk, Severity, Windows Security và execution 2398. Chụp riêng trang 2/2 chứa Event ID 4624, nút **Trang trước**, và tệp TXT có mã ca. Nếu cần chứng minh thông báo đẩy, chụp màn hình khóa riêng. |
 
 Chọn ảnh nét, giữ độ rộng thuận tiện để đọc mã, tránh ảnh BotFather hoặc ô credential. Nếu thiếu riêng ảnh thông báo đẩy sau lần gửi đầu, dùng nhóm thử khi đã sẵn sàng chụp và một hàng đợi phát lại mới có tên riêng. Mỗi file mới có chủ đích gửi một bộ tin thử mới.

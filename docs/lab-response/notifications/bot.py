@@ -40,7 +40,33 @@ MITRE = {
     "c2": "MITRE ATT&CK T1071.001 (Application Layer Protocol: Web Protocols)",
     "account": "MITRE ATT&CK T1110.001 (Brute Force: Password Guessing)",
 }
-AUTHORITY = {"AI_AUTO_LAB": "Tự động trong lab", "HUMAN_APPROVED": "Người vận hành phê duyệt"}
+# Display labels only: the keys are the controller's internal authority codes and stay unchanged.
+AUTHORITY = {"AI_AUTO_LAB": "AI tự động phản ứng", "HUMAN_APPROVED": "Người vận hành phê duyệt"}
+# Display labels for the controller's approval blocker codes. The codes themselves are
+# internal policy keys and are never rewritten; unknown codes are shown as received.
+REASON_LABELS = {
+    "risk_below_lab_floor": "điểm rủi ro dưới ngưỡng tự động",
+    "model_probability_below_lab_floor": "xác suất mô hình dưới ngưỡng tự động",
+    "outside_development_feature_support": "ngoài miền dữ liệu huấn luyện",
+    "lab_shadow": "chế độ giám sát, chưa bật phản ứng tự động",
+    "incomplete_evidence": "bằng chứng chưa đầy đủ",
+    "context_unavailable": "chưa có ngữ cảnh máy trạm",
+    "fewer_than_two_observed_sources": "ít hơn hai nguồn quan sát độc lập",
+    "incident_not_fresh": "sự cố đã quá hạn xử lý",
+    "asset_not_enrolled": "máy trạm chưa đăng ký",
+    "executor_not_ready": "Executor chưa sẵn sàng",
+    "unproven_target": "chưa chứng minh được đích",
+    "missing_native_windows_security": "thiếu nhật ký Windows Security",
+    "schema_mismatch": "sai phiên bản đặc trưng",
+    "unknown_family": "không xác định họ sự cố",
+    "account_requires_operator_approval": "tài khoản cần người vận hành duyệt",
+}
+REASON_CODE = re.compile(r"\b(" + "|".join(sorted(REASON_LABELS, key=len, reverse=True)) + r")\b")
+
+
+def reason_text(text):
+    """Render internal reason codes inside a message as operator-facing labels."""
+    return REASON_CODE.sub(lambda match: REASON_LABELS[match.group(1)], str(text))
 SOURCE = {
     "sysmon": "Sysmon", "windows_security": "Windows Security",
     "suricata": "Suricata", "suricata-eve": "Suricata EVE", "wazuh": "Wazuh",
@@ -660,7 +686,7 @@ def operator_control(cfg, event, decision, job, job_doc, command, anchor):
             return f"Không xem xét được hồ sơ: {error}", None
         blockers = review.get("approval_blockers") or []
         if blockers:
-            return "Chưa đủ điều kiện duyệt: " + ", ".join(blockers), None
+            return "Chưa đủ điều kiện duyệt: " + ", ".join(reason_text(b) for b in blockers), None
         body = _approval_body(family, review)
         if isinstance(body, str):
             return body, None
@@ -683,8 +709,9 @@ def operator_control(cfg, event, decision, job, job_doc, command, anchor):
                         f"Chi tiết: {error}"), buttons(
                     anchor, [("Thử duyệt lại", "confirm_approve")], [("Quay lại", "cancel")]
                 )
-            return f"Duyệt bị từ chối: {error}", None
-        return (f"Đã duyệt. Thẩm quyền {result.get('authority')}, mã tác vụ "
+            return f"Duyệt bị từ chối: {reason_text(error)}", None
+        authority = AUTHORITY.get(result.get("authority"), result.get("authority"))
+        return (f"Đã duyệt. Thẩm quyền {authority}, mã tác vụ "
                 f"{result.get('operation_id')}. Chờ biên nhận của Executor."), None
 
     operation = event.get("operation_id") or (job_doc or {}).get("operation_id") or (
@@ -767,7 +794,7 @@ def handle(call, cfg, db, update):
                 routing_controls.insert(0, ("Đề nghị AI xử lý", "ai"))
             controls.extend([[control] for control in routing_controls])
             if getattr(cfg, "control", None) is not None:
-                controls.append([("Duyệt và cấp tác vụ (thật)", "approve")])
+                controls.append([("Duyệt và cấp tác vụ", "approve")])
                 controls.append([("Từ chối", "reject")])
         operation = event.get("operation_id") or (job_doc or {}).get("operation_id")
         active = job and job["status"] not in (
@@ -815,7 +842,7 @@ def handle(call, cfg, db, update):
     except TelegramError as error:
         if error.code != 400:
             raise
-    prefix = "KIỂM THỬ PHÁT LẠI" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC Lab"
+    prefix = "PHÁT LẠI BẰNG CHỨNG" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC-AI"
     title_time = local_timestamp(event["recorded_at_utc"])
     if not rich_details:
         title_time = local_timestamp(now())

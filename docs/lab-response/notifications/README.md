@@ -7,7 +7,7 @@ Workflow `DATN Lab Live Response` được giữ nguyên theo bản nghiệm thu
 | Trạng thái | Nguồn của tin nhắn |
 | --- | --- |
 | Chờ xem xét Account | Quyết định Account dương, trạng thái `ASSISTED`, có lý do yêu cầu người duyệt |
-| Tự động trong lab hoặc đã được người duyệt cấp quyền | Bản ghi `JOB_CREATED` với `AI_AUTO_LAB` hoặc `HUMAN_APPROVED` |
+| AI tự động phản ứng hoặc đã được người duyệt cấp quyền | Bản ghi `JOB_CREATED` với `AI_AUTO_LAB` hoặc `HUMAN_APPROVED` |
 | Đã áp dụng, hoàn tác hoặc gặp lỗi | Biên nhận Windows gắn đúng `operation_id` |
 
 Biên nhận `APPLIED` cho thấy Executor ghi đã áp dụng. Để kết luận về tác động lên dịch vụ cần đối chiếu phép thử phía máy đích hoặc máy đối chứng. Relay bỏ các tác vụ `FUNCTIONAL_TEST`. Tin nhắn dùng các trường mã sự cố, mã tác vụ, loại tác vụ và thời điểm ghi nhận, không chuyển nhật ký gốc hay thông tin xác thực.
@@ -104,7 +104,7 @@ python3 relay.py --source "$ACCOUNT_2398_SNAPSHOT" \
   --replay-incident INC-FV3-68CCC4E68938
 ```
 
-Mỗi lệnh chỉ gửi trạng thái của một sự cố và gắn nhãn **KIỂM THỬ PHÁT LẠI**. Nếu lệnh báo còn tin chờ, giữ nguyên tệp hàng đợi và chạy lại cùng lệnh sau khi kiểm tra kết nối. Lệnh trả kết quả `replay delivered=3` cho 4043 và `replay delivered=4` cho 2398 khi dùng đúng hai bản sao đã kiểm tra.
+Mỗi lệnh chỉ gửi trạng thái của một sự cố và gắn nhãn **PHÁT LẠI BẰNG CHỨNG**. Nếu lệnh báo còn tin chờ, giữ nguyên tệp hàng đợi và chạy lại cùng lệnh sau khi kiểm tra kết nối. Lệnh trả kết quả `replay delivered=3` cho 4043 và `replay delivered=4` cho 2398 khi dùng đúng hai bản sao đã kiểm tra.
 
 - Đối chiếu mã thông báo và mã sự cố với `message_id` trong hàng đợi. Chụp cửa sổ workflow ở Editor, ảnh hàng đợi hoặc biên nhận đã che dữ liệu nhạy cảm và tin thực nhận của hai luồng. Để chứng minh thông báo đẩy, chụp màn hình điện thoại với thông báo của nhóm thử. Tránh chụp BotFather hoặc phần nhập credential.
 - Sau khi chụp, chọn Chat ID đích vận hành trong node Telegram và Publish. Khởi tạo relay live bằng hàng đợi riêng theo lệnh ở trên. Hồ sơ gốc tiếp tục chứng minh tác động, thẩm quyền và hoàn tác của hai ca.
