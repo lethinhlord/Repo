@@ -8,6 +8,7 @@ two native sources and freshness stay hard blockers.
 """
 
 import importlib
+import json
 import threading
 import time
 
@@ -283,4 +284,75 @@ def test_demo_metrics_reports_stage_latencies(tmp_path):
     row = next(r for r in report if r["operation_id"] == operation)
     assert row["family"] == "c2"
     assert row["mttr_seconds"] is not None
+    assert row["exposure_seconds"] is not None and row["exposure_seconds"] >= 0
+
+
+def test_demo_metrics_instant_accepts_epoch_and_iso8601():
+    metrics = _metrics_module()
+    epoch = 1797491400.0  # 2026-12-17T07:10:00Z
+    assert metrics._instant(epoch) == epoch
+    assert metrics._instant(int(epoch)) == epoch
+    assert metrics._instant(str(int(epoch))) == epoch
+    assert metrics._instant("2026-12-17T07:10:00Z") == epoch
+    assert metrics._instant("2026-12-17T07:10:00+00:00") == epoch
+    assert metrics._instant("2026-12-17T14:10:00+07:00") == epoch
+    assert metrics._instant("2026-12-17T07:10:00.250000Z") == epoch + 0.25
+    # Naive ISO is rejected like lab_runtime.service.instant(): no local-time guess.
+    for bad in (None, "", True, "2026-12-17T07:10:00", "not-a-time", float("nan")):
+        assert metrics._instant(bad) is None
+
+
+def _iso(instant):
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(instant, UTC).isoformat().replace("+00:00", "Z")
+
+
+def test_demo_metrics_measures_mttd_from_iso8601_start_time(tmp_path):
+    control = engine(tmp_path)
+    enroll(control)
+    control.arm()
+    # Back-date arming so a window that started 42 s ago is still eligible.
+    control.db.execute(
+        "UPDATE settings SET value=? WHERE key='armed_at'", (str(time.time() - 120),)
+    )
+    control.db.commit()
+    row = incident()
+    row["quality_status"] = "COMPLETE"
+    started = time.time() - 42
+    row["incident"]["start_time"] = _iso(started)
+    row["incident"]["end_time"] = _iso(time.time())
+    control.live = DispatchLiveStub(row)
+    assert control.tick("n8n-auto")["jobs_created"] == 1
+    operation = control.state()["jobs"][0]["operation_id"]
+    control.receipt("win11", dict(
+        endpoint_id="win11", operation_id=operation, status="APPLIED",
+        observed_at=int(time.time()) + 1,
+    ))
+    report = _metrics_module().collect(str(tmp_path / "control.sqlite3"))
+    row = next(r for r in report if r["operation_id"] == operation)
+    assert row["authority"] == "AI_AUTO_LAB"
+    assert 41 <= row["mttd_seconds"] <= 60
+    assert row["mttr_seconds"] is not None and row["mttr_seconds"] >= 0
+
+
+def test_demo_metrics_links_operator_approved_job_by_incident(c2):
+    review = c2_review(c2)
+    decision = json.loads(c2.db.execute(
+        "SELECT decision FROM incidents WHERE id='i-c2'"
+    ).fetchone()[0])
+    assert decision.get("operation_id") is None  # approval does not rewrite the decision
+    job = c2.approve_c2(c2_body(review))
+    for status in ("APPLIED", "ROLLED_BACK"):
+        c2.receipt("win11", dict(
+            endpoint_id="win11", operation_id=job["operation_id"], status=status,
+            observed_at=int(time.time()) + 1,
+        ))
+    path = c2.db.execute("PRAGMA database_list").fetchone()[2]
+    report = _metrics_module().collect(path)
+    row = next(r for r in report if r["incident_id"] == "i-c2")
+    assert row["disposition"] == "ASSISTED"
+    assert row["operation_id"] == job["operation_id"]
+    assert row["authority"] == job["authority"]
+    assert row["mttd_seconds"] is not None and row["mttd_seconds"] >= 0
+    assert row["mttr_seconds"] is not None and row["mttr_seconds"] >= 0
     assert row["exposure_seconds"] is not None and row["exposure_seconds"] >= 0

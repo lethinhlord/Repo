@@ -11,15 +11,41 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 
 def _instant(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    """Return epoch seconds for an epoch number or a timezone-aware ISO 8601 string.
+
+    The control store mixes both: the decision's decided_at and the endpoint receipts'
+    observed_at are epoch numbers, while the incident's start_time/end_time come from
+    the collector as ISO 8601 strings (e.g. 2026-12-17T08:15:00Z or +07:00). A naive
+    ISO string is rejected, exactly as lab_runtime.service.instant() rejects it, so
+    no local-time guess can silently shift MTTD by the UTC offset.
+    """
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        pass
+    else:
+        return number if math.isfinite(number) else None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.utcoffset() is None:
+        return None
+    return parsed.timestamp()
 
 
 def collect(db_path):
@@ -42,17 +68,37 @@ def collect(db_path):
                 or _instant(incident.get("end_time")),
                 "decided_at": _instant(decision.get("decided_at")),
             }
+        # Operator-approved actions (Telegram Duyệt, labctl approve/approve-c2) create
+        # the job after the decision was stored, so the decision row keeps
+        # operation_id=null. The job itself carries incident_id; use it as the link.
+        jobs_by_incident = {}
+        for row in connection.execute("SELECT id, body FROM jobs"):
+            job = json.loads(row["body"])
+            if job.get("incident_id"):
+                jobs_by_incident.setdefault(job["incident_id"], []).append({
+                    "operation_id": job.get("operation_id") or row["id"],
+                    "authority": job.get("authority"),
+                })
         receipts = {}
-        for row in connection.execute("SELECT operation, body FROM receipts"):
+        for row in connection.execute("SELECT operation, body FROM receipts ORDER BY id"):
             body = json.loads(row["body"])
             status, observed = body.get("status"), _instant(body.get("observed_at"))
             if status and observed is not None:
-                receipts.setdefault(row["operation"], {})[status] = observed
+                # Keep the first observation per status: a re-sent receipt must not
+                # stretch MTTR or exposure.
+                receipts.setdefault(row["operation"], {}).setdefault(status, observed)
     finally:
         connection.close()
 
     report = []
-    for entry in decisions.values():
+    for key, entry in decisions.items():
+        candidates = jobs_by_incident.get(entry["incident_id"]) or jobs_by_incident.get(key, [])
+        job = next(
+            (c for c in candidates if entry["operation_id"] in (None, c["operation_id"])),
+            None,
+        )
+        if entry["operation_id"] is None and job is not None:
+            entry["operation_id"] = job["operation_id"]
         applied = receipts.get(entry["operation_id"], {}).get("APPLIED")
         rolled = receipts.get(entry["operation_id"], {}).get("ROLLED_BACK")
         detect = diff(entry["decided_at"], entry["observed_at"])
@@ -60,6 +106,7 @@ def collect(db_path):
         exposure = diff(rolled, applied)
         report.append({
             **{k: entry[k] for k in ("incident_id", "family", "disposition", "operation_id")},
+            "authority": job["authority"] if job else None,
             "mttd_seconds": detect,
             "mttr_seconds": respond,
             "exposure_seconds": exposure,
@@ -87,6 +134,8 @@ def main():
         return
     for row in report:
         print(f"Sự cố {row['incident_id']} ({row['family']}, {row['disposition']})")
+        if row["operation_id"]:
+            print(f"  Tác vụ {row['operation_id']} ({row['authority'] or 'không rõ quyền'})")
         print(f"  MTTD quan sát→quyết định : {fmt(row['mttd_seconds'])}")
         print(f"  MTTR quyết định→APPLIED  : {fmt(row['mttr_seconds'])}")
         print(f"  Phơi nhiễm APPLIED→undo  : {fmt(row['exposure_seconds'])}")
