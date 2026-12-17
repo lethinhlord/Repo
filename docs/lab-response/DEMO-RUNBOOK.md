@@ -110,7 +110,7 @@ python3 notifications/bot.py \
   --approver-token-file /opt/datn/secrets/approver.token
 ```
 
-Khi có `--approver-token-file`, thẻ sự cố hiện thêm nút **Duyệt và cấp tác vụ (thật)**,
+Khi có `--approver-token-file`, thẻ sự cố hiện thêm nút **Duyệt và cấp tác vụ**,
 **Từ chối** và **Gỡ chặn / hoàn tác sớm**. Chỉ hai Telegram ID đã cấu hình bấm được.
 
 ---

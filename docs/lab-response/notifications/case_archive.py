@@ -98,7 +98,7 @@ def archive_payload(event, source, live, record, summary_lines, routing, title_t
     assert INCIDENT.fullmatch(incident)
     notes, activities = case_audit(source, incident)
     total, queried, rows = related_logs(live, record, limit=None)
-    mode = "KIỂM THỬ PHÁT LẠI" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC-AI LIVE"
+    mode = "PHÁT LẠI BẰNG CHỨNG" if event.get("delivery_mode") == "EVIDENCE_REPLAY" else "SOC-AI LIVE"
     lines = [
         f"HỒ SƠ SỰ CỐ {incident} · {title_time}", mode,
         f"Mốc xuất  {event['status']} · {event['recorded_at_utc']}",

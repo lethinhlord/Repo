@@ -251,8 +251,28 @@ class OperatorControlTests(unittest.TestCase):
         details, markup = bot.operator_control(
             SimpleNamespace(control=control), {"incident_id": "INC-X"},
             {"family": "c2"}, None, None, "confirm_approve", 10)
-        self.assertIn("unproven_target", details)
+        self.assertIn("chưa chứng minh được đích", details)
         self.assertEqual([c[0] for c in calls], ["/v1/operator/review-c2"])
+
+    def test_operator_text_shows_display_labels_not_internal_codes(self):
+        text = bot.reason_text("c2 approval blocked: risk_below_lab_floor, http-evidence:x=1")
+        self.assertEqual(
+            text, "c2 approval blocked: điểm rủi ro dưới ngưỡng tự động, http-evidence:x=1")
+        self.assertNotIn("lab", bot.reason_text(", ".join(bot.REASON_LABELS)).casefold())
+        # Internal authority codes stay as keys; only the shown label changed.
+        self.assertEqual(set(bot.AUTHORITY), {"AI_AUTO_LAB", "HUMAN_APPROVED"})
+        self.assertNotIn("lab", " ".join(bot.AUTHORITY.values()).casefold())
+        review = {"incident_id": "INC-X", "family": "c2", "target": "10.40.0.10",
+                  "evidence_sha256": "a" * 64, "approval_blockers": []}
+        control, _ = self.client({
+            "/v1/operator/review-c2": review,
+            "/v1/operator/approve-c2": {"authority": "AI_AUTO_LAB", "operation_id": "op-1"},
+        })
+        details, _ = bot.operator_control(
+            SimpleNamespace(control=control), {"incident_id": "INC-X"},
+            {"family": "c2"}, None, None, "confirm_approve", 10)
+        self.assertIn("AI tự động phản ứng", details)
+        self.assertNotIn("AI_AUTO_LAB", details)
 
     def test_confirm_unblock_requests_rollback(self):
         control, calls = self.client(
