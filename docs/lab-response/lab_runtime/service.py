@@ -656,6 +656,7 @@ class Control:
         row = record["incident"]
         reasons = []
         probability, prediction = None, None
+        ood_features = []
         family = row.get("family_hint")
         endpoint = self.asset_to_endpoint.get(row.get("asset_id", "").casefold())
         if row.get("feature_schema_version") != "features-v5-http-v1":
@@ -688,7 +689,8 @@ class Control:
                 raise ValueError("invalid model probability")
             if not prediction or probability < self.config.get("probability_floor", 0.9):
                 reasons.append("model_probability_below_lab_floor")
-            if result.get("out_of_distribution_features"):
+            ood_features = sorted(result.get("out_of_distribution_features") or [])
+            if ood_features:
                 reasons.append("outside_development_feature_support")
         else:
             reasons.append("unknown_family")
@@ -723,6 +725,9 @@ class Control:
             family=family,
             probability_malicious=probability,
             development_prediction=prediction,
+            # Audit which features left the 24-run development support. With any of
+            # them the probability is an extrapolation, not a measured accuracy.
+            out_of_distribution_features=ood_features,
             risk=risk,
             threat_intelligence="UNKNOWN",
             observed_sources=sorted(sources),

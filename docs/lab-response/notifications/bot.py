@@ -257,6 +257,24 @@ def read_case(source, event):
     return record, decision, job, job_doc, list(reversed(receipts))
 
 
+OOD_FEATURE = re.compile(r"[a-z0-9_]{1,64}", re.ASCII)
+
+
+def ood_lines(decision):
+    """A probability outside the development support is an extrapolation, not accuracy."""
+    if "outside_development_feature_support" not in (decision.get("reasons") or []):
+        return []
+    features = [
+        name for name in decision.get("out_of_distribution_features") or []
+        if isinstance(name, str) and OOD_FEATURE.fullmatch(name)
+    ][:6]
+    lines = ["Cảnh báo · Ngoài miền dữ liệu huấn luyện: xác suất chỉ tham khảo, "
+             "không phải độ chính xác của hệ thống"]
+    if features:
+        lines.append("Đặc trưng ngoài miền · " + ", ".join(features))
+    return lines
+
+
 def context(record, decision):
     observation = record.get("incident", {})
     families = {"c2": "HTTP C2", "account": "Tài khoản Windows"}
@@ -277,6 +295,7 @@ def context(record, decision):
     lines.append(f"Risk · {fmt_score(decision.get('risk'))}")
     if number(decision.get("probability_malicious"), 1):
         lines.append(f"Xác suất · {fmt_score(decision['probability_malicious'])}")
+        lines.extend(ood_lines(decision))
     if number(severity, 15):
         lines.append(f"Severity nguồn · {severity:g}/15")
     if quality in ("COMPLETE", "PARTIAL"):

@@ -78,6 +78,13 @@ def test_c2_assisted_when_model_reports_out_of_distribution(c2):
     assert c2.state()["jobs"] == []
 
 
+def test_decision_names_the_features_outside_development_support(c2):
+    review = c2_review(c2)
+    assert review["out_of_distribution_features"] == ["remote_logon_ratio"]
+    c2.predictor = ood_predictor(features=())
+    assert c2.review_c2({"incident_id": "i-c2"})["out_of_distribution_features"] == []
+
+
 def test_c2_human_approval_blocks_without_explicit_consent(c2):
     review = c2_review(c2)
     with pytest.raises(ValueError, match="out-of-distribution"):
