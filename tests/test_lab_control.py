@@ -508,6 +508,7 @@ def test_account_busy_live_lock_defers_approval_and_delivery(account):
     body = approval_request(account_review(account))
     # A non-reentrant lock allows the test to model another owner's live transaction.
     account.live.lock = threading.Lock()
+    account.approval_lock_timeout = 0.2
     with account.live.lock, pytest.raises(ValueError, match="busy_retry"):
         account.approve_account(body)
     assert not account.state()["jobs"]

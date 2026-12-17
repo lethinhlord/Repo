@@ -226,6 +226,24 @@ class OperatorControlTests(unittest.TestCase):
         self.assertIn("op-1", details)
         self.assertIsNone(markup)
 
+    def test_busy_approval_explains_and_offers_retry(self):
+        review = {"incident_id": "INC-X", "family": "c2", "target": "10.40.0.10",
+                  "evidence_sha256": "a" * 64, "approval_blockers": []}
+        busy = bot.ControlError(
+            "live:busy_retry_reviewed_approval: live evidence lock still held by finalize "
+            "for 11.2s after waiting 10s; no operation was created, retrying the same "
+            "approval is safe")
+        control, calls = self.client({
+            "/v1/operator/review-c2": review, "/v1/operator/approve-c2": busy,
+        })
+        details, markup = bot.operator_control(
+            SimpleNamespace(control=control), {"incident_id": "INC-X"},
+            {"family": "c2"}, None, None, "confirm_approve", 10)
+        self.assertIn("Chưa tạo tác vụ nào", details)
+        self.assertIn("finalize", details)
+        actions = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+        self.assertIn("datn:confirm_approve:10", actions)
+
     def test_approve_reports_blockers_without_approving(self):
         review = {"incident_id": "INC-X", "family": "c2",
                   "approval_blockers": ["unproven_target"]}

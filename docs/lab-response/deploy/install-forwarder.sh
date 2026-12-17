@@ -71,6 +71,9 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -B -m lab_runtime.forwarder --config /etc/datn-lab-forwarder/forwarder.json
 Restart=on-failure
 RestartSec=10
+# Exit 2 = REVIEW_REQUIRED (stream preserved for an operator). Do not restart-loop into
+# "Start request repeated too quickly"; see FORWARDER-ROTATION.md for recovery.
+RestartPreventExitStatus=2
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

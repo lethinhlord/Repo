@@ -85,6 +85,9 @@ class LiveAdapter:
         self.path = self.root / "live.sqlite3"
         self.clock = clock
         self.lock = threading.RLock()
+        # Diagnostic only: which live operation currently holds ``lock`` and since when
+        # (monotonic). Lets a refused approval name the owner instead of a bare "busy".
+        self.lock_holder = None
         self.features = LiveFeatureStateStore(
             self.root / "feature-state.sqlite3", feature_profile=HTTP_SCHEMA_VERSION
         )
@@ -231,9 +234,12 @@ class LiveAdapter:
         started = time.monotonic()
         with self.lock:
             acquired = time.monotonic()
+            previous = self.lock_holder
+            self.lock_holder = {"operation": operation, "since": acquired}
             try:
                 yield
             finally:
+                self.lock_holder = previous
                 finished = time.monotonic()
                 wait = acquired - started
                 hold = finished - acquired
@@ -857,7 +863,7 @@ class LiveAdapter:
         A late input since ARM conservatively stops the authorization epoch, even
         if the background reconciliation cursor has not yet reached that window.
         """
-        with self.lock:
+        with self.timed_lock("dispatch_snapshot"):
             with self.connection() as db:
                 if db.execute(
                     "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "

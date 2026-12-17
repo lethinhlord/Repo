@@ -33,6 +33,12 @@ OUT_OF_DISTRIBUTION_REASONS = frozenset({
 })
 TERMINAL = {"ROLLED_BACK", "EXPIRED_UNDELIVERED", "CANCELLED_UNDELIVERED", "NO_MUTATION"}
 RECEIPTS = {"PREPARED", "APPLIED", "ROLLED_BACK", "FAILED", "ROLLBACK_FAILED", "NO_MUTATION"}
+# A reviewed human approval waits this long for the live evidence lock, which ingest,
+# transport and finalize hold for short bounded periods. It must stay well below the
+# approver clients' HTTP timeouts (bot 30 s, labctl 90 s). Workflow ticks and executor
+# polls keep their non-blocking attempt: they are retried on their own schedule.
+APPROVAL_LIVE_LOCK_TIMEOUT = 10.0
+BUSY_APPROVAL = "live:busy_retry_reviewed_approval"
 
 
 def canonical(value):
@@ -136,6 +142,7 @@ class Control:
         # Separate from the control DB lock: reject overlapping workflow requests
         # instead of leaving multiple long-running finalize() calls queued.
         self.tick_gate = threading.Lock()
+        self.approval_lock_timeout = APPROVAL_LIVE_LOCK_TIMEOUT
         self.policies, self.policy_hashes = {}, {}
         credentials = config["credentials"]
         keys = [credentials[x] for x in ("operator", "workflow", "ingest")]
@@ -470,9 +477,11 @@ class Control:
         return None
 
     def approve_account(self, body):
-        with self.lock, self._try_live_lock() as acquired, self.db:
+        with self.lock, self._try_live_lock(
+            timeout=self.approval_lock_timeout, operation="approve_account"
+        ) as acquired, self.db:
             if not acquired:
-                raise ValueError("live:busy_retry_reviewed_approval")
+                raise self._busy_approval_error(body.get("incident_id"))
             record, execution_id = self._account_record(body["incident_id"])
             reviewed_hash = body.get("evidence_sha256")
             error = self._reviewed_snapshot_error(record, reviewed_hash)
@@ -558,9 +567,11 @@ class Control:
         )
 
     def approve_c2(self, body):
-        with self.lock, self._try_live_lock() as acquired, self.db:
+        with self.lock, self._try_live_lock(
+            timeout=self.approval_lock_timeout, operation="approve_c2"
+        ) as acquired, self.db:
             if not acquired:
-                raise ValueError("live:busy_retry_reviewed_approval")
+                raise self._busy_approval_error(body.get("incident_id"))
             record, execution_id = self._c2_record(body["incident_id"])
             reviewed_hash = body.get("evidence_sha256")
             error = self._reviewed_snapshot_error(record, reviewed_hash)
@@ -739,16 +750,48 @@ class Control:
         return float(row[0]) if row else None
 
     @contextmanager
-    def _try_live_lock(self, required=True):
+    def _try_live_lock(self, required=True, *, timeout=0.0, operation=None):
+        """Acquire live.lock after control.lock (the only nesting order in this process).
+
+        No thread ever waits for control.lock while holding live.lock (ingest, transport
+        and finalize take live.lock alone), so a bounded wait here cannot deadlock.
+        """
         if self.live is None or not required:
             yield True
             return
-        acquired = self.live.lock.acquire(blocking=False)
+        lock = self.live.lock
+        acquired = lock.acquire(timeout=timeout) if timeout > 0 else lock.acquire(blocking=False)
+        previous = None
+        if acquired and operation:
+            previous = getattr(self.live, "lock_holder", None)
+            self.live.lock_holder = {"operation": operation, "since": time.monotonic()}
         try:
             yield acquired
         finally:
             if acquired:
-                self.live.lock.release()
+                if operation:
+                    self.live.lock_holder = previous
+                lock.release()
+
+    def _busy_approval_error(self, incident_id):
+        """Explain a refused approval: who held the live lock, and that nothing changed."""
+        holder = getattr(self.live, "lock_holder", None) or {}
+        operation = holder.get("operation", "unknown")
+        since = holder.get("since")
+        held = round(time.monotonic() - since, 1) if isinstance(since, (int, float)) else None
+        print(json.dumps({
+            "status": "APPROVAL_LIVE_LOCK_BUSY",
+            "incident_id": incident_id if isinstance(incident_id, str) else None,
+            "waited_seconds": self.approval_lock_timeout,
+            "holder_operation": operation,
+            "holder_seconds": held,
+        }), flush=True)
+        held_text = f" for {held}s" if held is not None else ""
+        return ValueError(
+            f"{BUSY_APPROVAL}: live evidence lock still held by {operation}{held_text} "
+            f"after waiting {self.approval_lock_timeout:g}s; no operation was created, "
+            "retrying the same approval is safe"
+        )
 
     def _live_auto_guard(self, record):
         """Called under control lock and live lock, never from untrusted replay routes."""

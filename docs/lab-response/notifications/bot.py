@@ -614,6 +614,13 @@ def operator_control(cfg, event, decision, job, job_doc, command, anchor):
         try:
             result = control(approve_route, body)
         except ControlError as error:
+            if str(error).startswith("live:busy_retry"):
+                # The service waited for its live evidence lock and created nothing.
+                return ("Dịch vụ đang ghi hoặc đối chiếu bằng chứng nên chưa duyệt được. "
+                        "Chưa tạo tác vụ nào; bấm Thử duyệt lại sau vài giây.\n"
+                        f"Chi tiết: {error}"), buttons(
+                    anchor, [("Thử duyệt lại", "confirm_approve")], [("Quay lại", "cancel")]
+                )
             return f"Duyệt bị từ chối: {error}", None
         return (f"Đã duyệt. Thẩm quyền {result.get('authority')}, mã tác vụ "
                 f"{result.get('operation_id')}. Chờ biên nhận của Executor."), None

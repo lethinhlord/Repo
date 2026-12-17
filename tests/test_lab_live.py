@@ -489,11 +489,14 @@ def test_forwarder_rotation_fails_without_skipping(tmp_path):
             "state_dir": str(tmp_path / "state"),
         }
     )
-    archives.rename(tmp_path / "rotated")
+    # Rotation whose old bytes are gone (not held open, not renamed, not compressed):
+    # the stream must stop for review instead of silently starting elsewhere.
+    archives.unlink()
     archives.write_bytes(b'{"new":1}\n')
     with pytest.raises(ValueError, match="rotat|truncat"):
         instance.prepare()
     assert json.loads(instance.review.read_text())["reason"] == "ARCHIVES_ROTATED_OR_TRUNCATED"
+    assert not instance.spool.exists()
     restarted = forward.Forwarder(instance.config)
     with pytest.raises(ValueError, match="review"):
         restarted.prepare()
@@ -535,10 +538,16 @@ def test_forwarder_signed_eof_heartbeat_detects_partial_and_rotation(tmp_path):
     assert marks[-1]["eof"] is False and marks[-1]["healthy"] is True
     archives.rename(tmp_path / "archives.rotated")
     archives.write_bytes(b'{"new":1}\n')
+    # The renamed file still holds this stream: healthy, but never claimed as EOF.
     instance.heartbeat(sender=acknowledge)
+    assert marks[-1]["eof"] is False and marks[-1]["healthy"] is True
+    assert not instance.review.exists()
+    (tmp_path / "archives.rotated").unlink()
+    restarted = forward.Forwarder(instance.config)
+    restarted.heartbeat(sender=acknowledge)
     assert marks[-1]["healthy"] is False
     assert marks[-1]["reason"] == "ARCHIVES_ROTATED_OR_TRUNCATED"
-    assert instance.review.exists()
+    assert restarted.review.exists()
 
 
 def test_busy_forwarder_emits_watermark_after_acknowledged_batch(tmp_path, monkeypatch):
