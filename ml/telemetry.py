@@ -180,6 +180,25 @@ def event_time(event: dict[str, Any]) -> datetime | None:
     return parse_time(event.get("timestamp"))
 
 
+def publication_time(event: dict[str, Any]) -> datetime | None:
+    """Source emission (publication) time of an event.
+
+    Equal to :func:`event_time` for every record except a Suricata *flow*, whose
+    ``event_time`` is deliberately back-dated to the flow start while the EVE
+    record is only emitted when the flow ends (after an idle/active timeout).
+    A late-input integrity guard must measure arrival lateness against emission,
+    not against that back-dated start, otherwise a normally-delayed flow record
+    is mistaken for out-of-order ingestion. Feature attribution still uses the
+    flow start via :func:`event_time`; only arrival-lateness checks use this.
+    """
+    payload = suricata_payload(event)
+    if payload is not None:
+        emitted = parse_time(payload.get("timestamp"))
+        if emitted is not None:
+            return emitted
+    return event_time(event)
+
+
 def basename(value: Any) -> str:
     return str(value or "").replace("/", "\\").rsplit("\\", 1)[-1].casefold()
 

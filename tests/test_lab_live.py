@@ -1648,3 +1648,106 @@ def test_c2_record_carries_native_network_process_guids(enrolled_live, spoofed):
     else:
         assert c2["network_process_guids"] == ["{aaaa0000-0000-0000-0000-000000000001}"]
     assert results["account"]["network_process_guids"] == []
+
+
+def iso(start, offset):
+    return datetime.fromtimestamp(start + offset, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def suricata_flow(start_iso, emitted_iso):
+    """A Suricata EVE flow: attributed to its start but emitted at flow end."""
+    return {
+        "id": "suricata-flow",
+        "timestamp": emitted_iso,
+        "rule": {"id": "86601", "level": 3},
+        "agent": {"id": "005", "name": "NET-SENSOR"},
+        "location": "/var/log/suricata/eve.json",
+        "data": {
+            "event_type": "flow",
+            "timestamp": emitted_iso,
+            "src_ip": "10.20.0.10",
+            "dest_ip": "10.40.0.10",
+            "src_port": 60036,
+            "dest_port": 8081,
+            "proto": "TCP",
+            "flow": {
+                "start": start_iso,
+                "pkts_toserver": 4,
+                "pkts_toclient": 4,
+                "bytes_toserver": 512,
+                "bytes_toclient": 512,
+                "state": "closed",
+                "reason": "timeout",
+            },
+        },
+    }
+
+
+def test_publication_time_uses_flow_emission_not_backdated_start():
+    from ml.telemetry import event_time, publication_time
+
+    event = suricata_flow("2026-11-28T00:00:30Z", "2026-11-28T00:05:50Z")
+    # Feature attribution keeps the flow start; the publication clock is flow end.
+    assert event_time(event).isoformat() == "2026-11-28T00:00:30+00:00"
+    assert publication_time(event).isoformat() == "2026-11-28T00:05:50+00:00"
+    # A non-flow native event publishes at its own clock, unchanged.
+    windows = raw_event("2026-11-28T00:05:25Z")
+    assert publication_time(windows) == event_time(windows)
+
+
+def test_ingest_records_flow_emission_as_published_at(enrolled_live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 400
+    # Flow started 300s earlier but was only emitted (and delivered) ~2s ago.
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{
+            "offset": 2000,
+            "raw": suricata_flow(iso(start, 100), iso(start, 398)),
+        }],
+    })
+    with adapter.connection() as db:
+        row = db.execute(
+            "SELECT event_at,published_at,received_at,status "
+            "FROM raw_events WHERE occurrence LIKE '%:2000'"
+        ).fetchone()
+    assert row["status"] != "IGNORED"
+    assert row["event_at"] == start + 100          # model attribution: flow start
+    assert row["published_at"] == start + 398       # integrity clock: flow end
+    assert row["received_at"] == start + 400
+
+
+def test_flow_emitted_late_but_delivered_on_time_does_not_disarm(enrolled_live):
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    record = adapter.finalize(max_windows=1, max_returns=64)[0]
+    key = record["incident"]["incident_id"]
+    checked, reason = adapter.dispatch_snapshot(key, start + 660)
+    assert reason is None and checked == record
+
+    # A flow attributed to a long-closed start window, but published and received
+    # on time, must NOT be mistaken for late input. Insert a settled receipt so
+    # the guard reads published_at, not the back-dated event_at.
+    with adapter.connection() as db:
+        db.execute(
+            "INSERT INTO raw_events(occurrence,alert_id,digest,raw_json,"
+            "received_at,event_at,status,published_at) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                "flow-stream:1", "flow-ontime", "digest-ontime",
+                json.dumps(suricata_flow(iso(start, 30), iso(start, 659))),
+                start + 661, start + 30, "INGESTED", start + 659,
+            ),
+        )
+    checked, reason = adapter.dispatch_snapshot(key, start + 660)
+    assert reason is None and checked == record
+
+    # A genuinely late receipt (emitted long before it arrived) still disarms.
+    with adapter.connection() as db:
+        db.execute(
+            "UPDATE raw_events SET published_at=? WHERE occurrence='flow-stream:1'",
+            (start + 30,),
+        )
+    assert adapter.dispatch_snapshot(key, start + 660) == (
+        None, "live:late_input_since_arm",
+    )

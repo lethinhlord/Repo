@@ -21,7 +21,13 @@ from ml.context import load_baseline, verify_baseline_capture
 from ml.feature_pipeline import _family
 from ml.http_features import HTTP_SCHEMA_VERSION
 from ml.http_pipeline import ROOT, _collection_config
-from ml.telemetry import event_time, process_guid, suricata_payload, windows_fields
+from ml.telemetry import (
+    event_time,
+    process_guid,
+    publication_time,
+    suricata_payload,
+    windows_fields,
+)
 
 from .wire import MAX_BODY, MAX_RECORDS, canonical
 from .wire import sign_envelope as sign_envelope
@@ -157,6 +163,26 @@ class LiveAdapter:
                 db.execute("ALTER TABLE raw_events ADD COLUMN provisional_json TEXT")
             if "scope_reason" not in columns:
                 db.execute("ALTER TABLE raw_events ADD COLUMN scope_reason TEXT")
+            if "published_at" not in columns:
+                db.execute("ALTER TABLE raw_events ADD COLUMN published_at REAL")
+            if db.execute(
+                "SELECT 1 FROM metadata WHERE key='published_at_v1'"
+            ).fetchone() is None:
+                # Backfill the source emission time for every receipt that predates
+                # this column so the late-input guard reads the publication clock,
+                # not the back-dated flow start. Timestamps only; no evidence byte,
+                # closure or delivery revision changes.
+                for row in db.execute(
+                    "SELECT occurrence,raw_json,event_at FROM raw_events "
+                    "WHERE published_at IS NULL"
+                ).fetchall():
+                    emitted = publication_time(json.loads(row["raw_json"]))
+                    value = emitted.timestamp() if emitted is not None else row["event_at"]
+                    db.execute(
+                        "UPDATE raw_events SET published_at=? WHERE occurrence=?",
+                        (value, row["occurrence"]),
+                    )
+                db.execute("INSERT INTO metadata VALUES ('published_at_v1','1')")
             db.execute("INSERT OR IGNORE INTO metadata VALUES ('activated_at',?)", (str(clock()),))
             migrated = db.execute(
                 "SELECT value FROM metadata WHERE key='outbox_initialized'"
@@ -313,6 +339,7 @@ class LiveAdapter:
                         counts["duplicates"] += 1
                         continue
                     at = event_time(raw)
+                    emitted = publication_time(raw)
                     reason = None
                     if at is None:
                         reason = "live:missing_native_timestamp"
@@ -331,8 +358,8 @@ class LiveAdapter:
                     status = "IGNORED" if ignored else "QUARANTINED" if reason else "PENDING"
                     db.execute(
                         "INSERT INTO raw_events(occurrence,alert_id,digest,raw_json,received_at,"
-                        "event_at,status,error,incident_id,close_at,scope_reason) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        "event_at,status,error,incident_id,close_at,scope_reason,published_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             occurrence,
                             alert_id,
@@ -345,6 +372,8 @@ class LiveAdapter:
                             None,
                             None,
                             "live:outside_feature_profile" if outside else None,
+                            emitted.timestamp() if emitted is not None
+                            else (at.timestamp() if at else None),
                         ),
                     )
                     if ignored:
@@ -862,13 +891,18 @@ class LiveAdapter:
 
         A late input since ARM conservatively stops the authorization epoch, even
         if the background reconciliation cursor has not yet reached that window.
+        Lateness is measured against each receipt's source emission time
+        (``published_at``), not its model ``event_at``: a Suricata flow is
+        attributed to its start but emitted only at flow end, so comparing its
+        on-time arrival against the back-dated start would otherwise disarm the
+        epoch for an input that was never actually late.
         """
         with self.timed_lock("dispatch_snapshot"):
             with self.connection() as db:
                 if db.execute(
                     "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
-                    "AND (event_at IS NULL OR received_at > "
-                    "CAST(event_at/300 AS INTEGER)*300+300+?) LIMIT 1",
+                    "AND (published_at IS NULL OR received_at > "
+                    "CAST(published_at/300 AS INTEGER)*300+300+?) LIMIT 1",
                     (armed_at, self.features.late_arrival_grace_seconds),
                 ).fetchone():
                     return None, "live:late_input_since_arm"
