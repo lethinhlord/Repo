@@ -1045,3 +1045,21 @@ def test_adding_approver_credential_keeps_existing_state(tmp_path):
     config["probability_floor"] = 0.8
     with pytest.raises(ValueError, match="new state_dir"):
         type(c)(config, predictor=c.predictor, live=None)
+
+
+def test_revision_of_incident_without_automation_keeps_arm(tmp_path):
+    """A late closure change of an incident no automated decision relied on
+    revokes that incident only; ARM stays (Suricata flows are routinely late)."""
+    c = engine(tmp_path)
+    enroll(c)
+    c.arm()
+    row = incident()
+    c.accept_incident(row)
+    changed = json.loads(json.dumps(row))
+    changed["incident"]["observation_quality"] = "PARTIAL"
+    changed["incident"]["review_reasons"] = ["live:closure_invalidated"]
+    assert c.accept_incident(changed) is False
+    assert c.mode() == "LAB_AUTHORIZED"
+    assert c.state()["decisions"][0]["disposition"] == "REVOKED_REQUIRES_REVIEW"
+    assert c.last_error == "late_or_conflicting_closure_revoked_incident"
+    assert c.tick("exec")["jobs_created"] == 0
