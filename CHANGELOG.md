@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased — 2026-12-18
+
+### Fixed
+
+- ARM late-input guard (`live:late_input_since_arm`): `dispatch_snapshot` judged
+  "late" over every raw record received since ARM / incident start, from any host
+  and any 300s bucket. Suricata flow records are attributed to `flow.start` and
+  emitted only after the flow ends plus Suricata's flow timeout (tcp `closed` 60s,
+  idle `established` timeout), so some flow is almost always "late" somewhere: every
+  ARM epoch was disarmed and approvals were refused regardless of the candidate's
+  evidence. The check is now scoped like the core's `finalize_window`: members of the
+  candidate incident, unassigned/quarantined input in its own bucket, and input
+  without a native clock. A late record in the candidate's own window still refuses
+  dispatch and disarms. Unknown windows keep the old global check.
+- Conflicting closure (`late_or_conflicting_closure_disarmed_lab`): a late revision of
+  any finalized incident switched the whole epoch to SHADOW. It now disarms only when
+  an AI_AUTO_LAB decision or job relied on that incident (unchanged behaviour there);
+  otherwise only that incident is revoked (`REVOKED_REQUIRES_REVIEW`, its undelivered
+  jobs cancelled) and `last_error` reads `late_or_conflicting_closure_revoked_incident`.
+  Thresholds, model, 300s window, grace, OOD and approval blockers are unchanged.
+
 ## Unreleased — 2026-12-17
 
 ### Fixed

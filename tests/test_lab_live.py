@@ -1648,3 +1648,33 @@ def test_c2_record_carries_native_network_process_guids(enrolled_live, spoofed):
     else:
         assert c2["network_process_guids"] == ["{aaaa0000-0000-0000-0000-000000000001}"]
     assert results["account"]["network_process_guids"] == []
+
+
+def test_late_input_in_unrelated_window_does_not_revoke_dispatch(enrolled_live):
+    """A late record in another 300s bucket (e.g. a Suricata flow attributed to
+    flow.start, emitted after its flow timeout) cannot change this snapshot."""
+    adapter, current, start = enrolled_live
+    current[0] = start + 661
+    transport_mark(adapter, start, current[0])
+    record = adapter.finalize(max_windows=1, max_returns=64)[0]
+    key = record["incident"]["incident_id"]
+    current[0] = start + 665
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        # Native time in the previous bucket [00:00,00:05), received after its
+        # close (00:06 incl. grace): late, but for a different window.
+        "records": [{"offset": 2000, "raw": raw_event("2026-11-28T00:02:00Z", event_id="4625")}],
+    })
+    with adapter.connection() as db:
+        assert db.execute(
+            "SELECT count(*) FROM raw_events WHERE received_at>event_at+60 "
+            "AND event_at<?", (start + 300,)
+        ).fetchone()[0] == 1
+    checked, reason = adapter.dispatch_snapshot(key, start + 660)
+    assert reason is None and checked == record
+    # A late record in the candidate's own bucket still stops dispatch.
+    adapter.ingest({
+        "stream_id": "f0a50b69-69f0-41e2-a91e-cbf5ccb981dc",
+        "records": [{"offset": 2001, "raw": raw_event("2026-11-28T00:05:25Z", event_id="4625")}],
+    })
+    assert adapter.dispatch_snapshot(key, start + 660) == (None, "live:late_input_since_arm")

@@ -313,8 +313,18 @@ class Control:
                 # A late native event may revoke an already finalized close.
                 # Preserve both observations in the audit; never keep delivering
                 # a queued decision based on superseded COMPLETE evidence.
-                self.db.execute("UPDATE settings SET value='SHADOW' WHERE key='mode'")
-                self._cancel_undelivered_auto()
+                if self._automation_relied_on(key):
+                    # Automated authority used the superseded evidence: stop the
+                    # whole authorization epoch, exactly as before.
+                    self.db.execute("UPDATE settings SET value='SHADOW' WHERE key='mode'")
+                    self._cancel_undelivered_auto()
+                    self.last_error = "late_or_conflicting_closure_disarmed_lab"
+                else:
+                    # Only a human-review (ASSISTED) or not yet evaluated incident
+                    # changed. Revoke that incident and its undelivered jobs; a late
+                    # Suricata flow in an unrelated window must not disarm ARM.
+                    self._cancel_undelivered_auto(key)
+                    self.last_error = "late_or_conflicting_closure_revoked_incident"
                 revoked = json.loads(canonical(record))
                 self.db.execute(
                     "UPDATE jobs SET status='CANCELLED_UNDELIVERED' WHERE status='QUEUED' "
@@ -341,12 +351,24 @@ class Control:
                     "UPDATE incidents SET hash=?,body=?,decision=?,processed=1 WHERE id=?",
                     (payload_hash, canonical(revoked).decode(), canonical(decision).decode(), key),
                 )
-                self.last_error = "late_or_conflicting_closure_disarmed_lab"
                 return False
             self.db.execute(
                 "INSERT OR IGNORE INTO incidents(id,hash,body) VALUES (?,?,?)",
                 (key, payload_hash, canonical(record).decode()),
             )
+
+    def _automation_relied_on(self, key):
+        """True when an AI_AUTO_LAB decision or job was based on this incident."""
+        row = self.db.execute("SELECT decision FROM incidents WHERE id=?", (key,)).fetchone()
+        if row and row["decision"] and (
+            json.loads(row["decision"]).get("disposition") == "LAB_AUTO_CANDIDATE"
+        ):
+            return True
+        return self.db.execute(
+            "SELECT 1 FROM jobs WHERE json_extract(body,'$.incident_id')=? "
+            "AND json_extract(body,'$.authority')='AI_AUTO_LAB' LIMIT 1",
+            (key,),
+        ).fetchone() is not None
 
     def _new_job(self, endpoint, action, target, authority, *, incident_id=None, approval=None):
         policy = self.policies.get(endpoint)

@@ -862,15 +862,44 @@ class LiveAdapter:
 
         A late input since ARM conservatively stops the authorization epoch, even
         if the background reconciliation cursor has not yet reached that window.
+
+        "Late" is judged for the evidence this dispatch relies on: members of the
+        candidate incident, any unassigned/quarantined input whose native time
+        falls in the candidate's 300s bucket, and input without a native clock.
+        The core closes and invalidates windows per incident (finalize_window
+        checks only that incident's members), so a late record that belongs to
+        another, unrelated window cannot change this snapshot. Suricata flow
+        records are attributed to ``flow.start`` and are emitted only after the
+        flow ends plus Suricata's flow timeout, so on a real network some flow
+        is almost always "late" somewhere; a global check therefore revoked
+        every ARM epoch and every human approval regardless of the evidence.
         """
+        grace = self.features.late_arrival_grace_seconds
         with self.timed_lock("dispatch_snapshot"):
             with self.connection() as db:
-                if db.execute(
-                    "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
-                    "AND (event_at IS NULL OR received_at > "
-                    "CAST(event_at/300 AS INTEGER)*300+300+?) LIMIT 1",
-                    (armed_at, self.features.late_arrival_grace_seconds),
-                ).fetchone():
+                first = db.execute(
+                    "SELECT MIN(event_at) FROM raw_events WHERE incident_id=?",
+                    (incident_id,),
+                ).fetchone()[0]
+                if first is None:
+                    # Unknown window: keep the conservative global check.
+                    late = db.execute(
+                        "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
+                        "AND (event_at IS NULL OR received_at > "
+                        "CAST(event_at/300 AS INTEGER)*300+300+?) LIMIT 1",
+                        (armed_at, grace),
+                    ).fetchone()
+                else:
+                    bucket = math.floor(first / 300) * 300
+                    late = db.execute(
+                        "SELECT 1 FROM raw_events WHERE received_at>=? AND status!='IGNORED' "
+                        "AND (event_at IS NULL OR ("
+                        "received_at > CAST(event_at/300 AS INTEGER)*300+300+? "
+                        "AND (incident_id=? OR (incident_id IS NULL "
+                        "AND event_at>=? AND event_at<?)))) LIMIT 1",
+                        (armed_at, grace, incident_id, bucket, bucket + 300),
+                    ).fetchone()
+                if late:
                     return None, "live:late_input_since_arm"
                 if db.execute("SELECT 1 FROM raw_events WHERE status='PENDING' LIMIT 1").fetchone():
                     return None, "live:dispatch_pending_raw"
