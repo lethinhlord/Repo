@@ -80,9 +80,6 @@ described in the dedicated guide; keep the two original collection SHAs intact.
 The Colab notebook accepts
 `train.jsonl`, `validation.jsonl`, `dataset_manifest.json` and `colab-upload.sha256`,
 and checks the approved SHA against the manifest before installing or running code.
-Historical validation records are under [docs/history](docs/history/README.md);
-they are not current operating instructions or proof of real-lab acceptance.
-
 For the complete test, lint and readiness gate, run
 `./scripts/verify_collection_dataset.sh`; set `REQUIRE_TARGET=1` to require all 12 runs
 per stratum. It selects `operator-logs/collection-sources-active.yaml` when present;

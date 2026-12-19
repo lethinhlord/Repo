@@ -8,9 +8,8 @@ evidence, not a real training dataset or acceptance of the four-VM deployment.
 - Image: `jasonish/suricata:8.0.7` (community-maintained image).
 - Image digest: `sha256:bf4bea5b45d9c10265a3ee6628e2ec8930b9d1fb7caf9d1afb63af413b9cbb26`.
 - EVE SHA-256: `9591088daa4aa63f112cc091689a81db7599e0611c035f7f2706f386b458470b`.
-- Source generation and PCAP are retained in the external audit evidence directory:
-  `D:\DataCodex\2026-10-05\c\outputs\handoff-audit-20261028\suricata-probe`.
-- Source PCAP generator: `pcap_probe.py` in that audit directory's parent.
+- Source generation script and PCAP are retained outside the repository with the
+  2026-10-28 handoff audit evidence (`suricata-probe`, generator `pcap_probe.py`).
 
 The HTTP request/response flow has final counters 335 + 319 = **654 bytes**;
 its alert carries an earlier cumulative snapshot of 281 + 211 = 492 bytes. Those

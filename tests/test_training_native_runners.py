@@ -21,7 +21,7 @@ def shell():
 
 def native_environment():
     env = os.environ.copy()
-    # Python inherits PS7's module paths from Codex; Windows PowerShell does not
+    # Python inherits PS7's module paths from the parent PS7 session; Windows PowerShell does not
     # sanitize them as it does when directly launched by PS7. Use the PS5 builtins.
     env["PSModulePath"] = str(
         Path(env.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/Modules"

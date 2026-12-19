@@ -2506,7 +2506,7 @@ luôn checkout GitHub đúng SHA; không cần gửi code offline.
 Chỉ thực hiện trong checkout sạch đúng source đã review và runtime có inventory
 khớp config/supplemental-training-review.json. Runtime collector của Kiên được
 G7 ghi riêng; không mặc định Python hệ thống bất kỳ là runtime được phép dựng
-dataset. Builder của Thịnh đã có môi trường D:\Repo\.venv-codex; không pip upgrade.
+dataset. Builder của Thịnh đã có môi trường D:\Repo\.venv; không pip upgrade.
 Nếu inventory không khớp phải tái kiểm runtime, không thêm hash cho qua.
 
 Ví dụ Windows PowerShell, thay đường dẫn INPUT_PROJECT bằng root dữ liệu đã
@@ -2516,7 +2516,7 @@ nội dung locked test hoặc mở bảng feature held-out để thiết kế:
 ```powershell
 $ErrorActionPreference='Stop'
 Set-Location D:\Repo
-$Python='D:\Repo\.venv-codex\Scripts\python.exe'
+$Python='D:\Repo\.venv\Scripts\python.exe'
 $InputProject=Read-Host 'Full restored input-project path'
 $Plan=Join-Path $InputProject 'operator-logs\supplemental-plan.json'
 $Stamp=Get-Date -Format yyyyMMddTHHmmss

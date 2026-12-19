@@ -23,8 +23,6 @@ Candidate: [collection-v4.0.0-candidate.7](https://github.com/lethinhlord/Repo/t
 Lab đã có bốn pilot candidate.4: dùng [hướng dẫn G7 kế thừa](g7-existing-candidate4-pilots.md).
 Lab đã thu source6: làm [nâng cấp candidate.7](collector-upgrade-candidate7.md)
 trước khi resume trainable. Giữ source6 riêng, không sửa frozen identity để ghép nguồn.
-Đối chiếu nguyên nhân, bằng chứng và giới hạn ở
-[biên bản khắc phục PR21](pr21-verification-20261114.md).
 
 - Thiết kế20trainable+8challenge đã triển khai:10pairedcohort, neutralusers,
   cùng HTTP/DNS endpoint/tool, schedule frozen theo seed và kiểm observed account.
@@ -71,7 +69,5 @@ test evidence mới trước khi dùng. Container local features-v2 chưa phải
 thu candidate features-v3; không dùng health của container cũ làm bằng chứng mới.
 
 [Thiết kế/giới hạn](collection-training-design.md),
-[biên bản lịch sử 08/11](collection-v4-verification-20261108.md),
 [contract](week3-data-contract.md),
-[training](week3-model-training-runbook.md),
-[ledger công việc](../tasks/audit-remediation-20261107.md).
+[training](week3-model-training-runbook.md).
