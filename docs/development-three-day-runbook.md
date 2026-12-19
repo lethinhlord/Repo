@@ -2572,12 +2572,12 @@ luôn checkout GitHub đúng SHA; không cần gửi code offline.
 
 Chỉ chạy checkout sạch đúng tag mới và runtime có inventory trong
 config/development-training-review.json. Runtime collector Kiên được G7 ghi
-riêng. Builder hiện có D:\Repo\.venv-codex; không pip upgrade hoặc tự thêm hash
+riêng. Builder hiện có D:\Repo\.venv; không pip upgrade hoặc tự thêm hash
 runtime cho qua. Input là root restore có data/raw, evidence và operator-logs,
 không chỉ thư mục scenario-runs hay tám file đầu ra cuối. Giữ nguyên cả backup.
 
 Trên máy Thịnh, checkout tag từ GitHub trong D:\Repo sau khi đảm bảo không có
-thay đổi đang làm. Môi trường .venv-codex được giữ; dữ liệu cũ giữ riêng.
+thay đổi đang làm. Môi trường .venv được giữ; dữ liệu cũ giữ riêng.
 
 ```powershell
 $ErrorActionPreference='Stop'
@@ -2588,7 +2588,7 @@ git fetch origin tag development-collection-v1.0.0-candidate.1
 if ($LASTEXITCODE -ne 0) { throw 'Fetch failed' }
 git switch --detach development-collection-v1.0.0-candidate.1
 if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
-$Python='D:\Repo\.venv-codex\Scripts\python.exe'
+$Python='D:\Repo\.venv\Scripts\python.exe'
 $InputProject=Read-Host 'Full restored input-project path'
 $Plan=Join-Path $InputProject 'operator-logs\development-plan.json'
 $Stamp=Get-Date -Format yyyyMMddTHHmmss
